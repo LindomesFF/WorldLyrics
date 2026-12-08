@@ -1,0 +1,82 @@
+name: Release WorldLyrics
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: worldlyrics-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Fetch pinned API 15 CN development references
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF_NAME -notmatch '^v\d+\.\d+\.\d+$') { throw 'Expected vMAJOR.MINOR.PATCH' }
+          $archive = Join-Path $env:RUNNER_TEMP 'dalamud.7z'
+          $refs = Join-Path $env:RUNNER_TEMP 'dalamud-15.0.4.2'
+          $uri = 'https://raw.githubusercontent.com/ottercorp/dalamud-distrib/09208d3daa0c6d875c2e8acae8fa7b4fd98ff89e/latest.7z'
+          Invoke-WebRequest -Uri $uri -OutFile $archive -MaximumRetryCount 3
+          7z x $archive "-o$refs" -y
+          if ($LASTEXITCODE) { throw 'Reference archive extraction failed' }
+          $dll = @(Get-ChildItem -LiteralPath $refs -Filter 'Dalamud.dll' -Recurse)
+          if ($dll.Count -ne 1 -or (Get-FileHash -LiteralPath $dll[0].FullName).Hash -ne 'D3A4FFD55935E55C1E2677D6DD1A27C89A84BD207C15645AA4FD169845B49276') { throw 'CN reference mismatch' }
+          "DalamudLibPath=$($dll[0].DirectoryName)" >> $env:GITHUB_ENV
+
+      - name: Build tag and generate repository index
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:GITHUB_REF_NAME.Substring(1)
+          $repo = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          dotnet build WorldLyrics.csproj -c Release "-p:Version=$ver" "-p:RepoUrl=$repo" -warnaserror
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          $out = 'bin/Release/net10.0-windows'
+          $plugin = Get-Content -Raw "$out/WorldLyrics.json" | ConvertFrom-Json
+          if ($plugin.InternalName -ne 'WorldLyrics' -or $plugin.DalamudApiLevel -ne 15 -or [version]$plugin.AssemblyVersion -ne [version]"$ver.0") { throw 'Unexpected plugin manifest' }
+          $url = "$repo/releases/download/$env:GITHUB_REF_NAME/WorldLyrics.zip"
+          foreach ($key in 'DownloadLinkInstall','DownloadLinkUpdate','DownloadLinkTesting') {
+            $plugin | Add-Member -NotePropertyName $key -NotePropertyValue $url -Force
+          }
+          $plugin | Add-Member -NotePropertyName LastUpdate -NotePropertyValue ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) -Force
+          ConvertTo-Json -InputObject @($plugin) -Depth 10 | Set-Content -Encoding utf8NoBOM pluginmaster.json
+          Copy-Item -LiteralPath "$out/WorldLyrics/latest.zip" -Destination WorldLyrics.zip
+          $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path WorldLyrics.zip))
+          try {
+            $entries = @($zip.Entries.FullName)
+            foreach ($required in 'WorldLyrics.dll','WorldLyrics.json','LICENSE','CsWinRT-LICENSE.txt','CsWinRT-NOTICE.txt') {
+              if ($required -notin $entries) { throw "Missing packaged file $required" }
+            }
+            if (@($entries | Where-Object { $_ -like '*.dll' -and $_ -notin @('WorldLyrics.dll') }).Count) { throw 'Unexpected dependency in release' }
+          } finally { $zip.Dispose() }
+
+      - name: Publish archive and stable pluginmaster feed
+        env:
+          GH_TOKEN: '${{ github.token }}'
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $existing = gh release list --limit 100 --json tagName,isDraft | ConvertFrom-Json
+          if ($LASTEXITCODE) { throw 'Unable to read releases' }
+          $found = $existing | Where-Object tagName -eq $tag
+          if (!$found) {
+            gh release create $tag --verify-tag --draft --title "WorldLyrics $tag" --generate-notes
+            if ($LASTEXITCODE) { throw 'Draft creation failed' }
+          }
+          gh release upload $tag WorldLyrics.zip pluginmaster.json --clobber
+          if ($LASTEXITCODE) { throw 'Asset upload failed' }
+          $newer = $existing | Where-Object { !$_.isDraft -and $_.tagName -match '^v\d+\.\d+\.\d+$' -and [version]$_.tagName.Substring(1) -gt [version]$tag.Substring(1) }
+          if ($newer) { gh release edit $tag --draft=false --latest=false }
+          else { gh release edit $tag --draft=false --latest }
+          if ($LASTEXITCODE) { throw 'Publication failed' }

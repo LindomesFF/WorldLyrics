@@ -1,0 +1,54 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <CsWinRTEmbedded>true</CsWinRTEmbedded>
+    <CsWinRTWindowsMetadata>"$(NuGetPackageRoot)microsoft.windows.sdk.net.ref\10.0.19041.57\winmd"</CsWinRTWindowsMetadata>
+    <CsWinRTGeneratedFilesDir>$(MSBuildProjectDirectory)\obj\$(Configuration)\$(TargetFramework)\MediaProjection\</CsWinRTGeneratedFilesDir>
+    <CsWinRTIncludes>
+      Windows.Media.Control;Windows.Media.MediaPlaybackType;Windows.Media.MediaPlaybackAutoRepeatMode;
+      Windows.Foundation.IAsync;Windows.Foundation.Async;Windows.Foundation.TypedEventHandler;
+      Windows.Foundation.UniversalApiContract;Windows.Foundation.FoundationContract;
+      Windows.Foundation.Metadata.ContractVersion;Windows.Foundation.Metadata.Overload;
+      Windows.Storage.Streams.IRandomAccessStream;Windows.Storage.Streams.IContentTypeProvider;
+      Windows.Storage.Streams.IInputStream;Windows.Storage.Streams.IOutputStream;
+      Windows.Storage.Streams.IBuffer;Windows.Storage.Streams.InputStreamOptions
+    </CsWinRTIncludes>
+    <CsWinRTExcludes>Windows;Microsoft;Windows.Storage.Streams.IBufferFactory;Windows.Storage.Streams.IBufferStatics;Windows.Storage.Streams.IRandomAccessStreamReferenceStatics;Windows.Storage.Streams.IRandomAccessStreamStatics</CsWinRTExcludes>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PlatformTarget>x64</PlatformTarget>
+    <DefaultItemExcludes>$(DefaultItemExcludes);tools\VisualTests\**</DefaultItemExcludes>
+    <Nullable>enable</Nullable>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+    <PathMap>$(MSBuildProjectDirectory)=WorldLyrics</PathMap>
+    <Version>0.2.12</Version>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <DalamudLibPath Condition="'$(DalamudLibPath)' == '' and '$(DALAMUD_HOME)' != ''">$(DALAMUD_HOME)</DalamudLibPath>
+    <DalamudLibPath Condition="'$(DalamudLibPath)' == ''">$(APPDATA)\XIVLauncherCN\addon\Hooks\15.0.4.2</DalamudLibPath>
+    <Name>WorldLyrics</Name>
+    <Author>Lindomes</Author>
+    <Description>World-space synchronized lyrics and instrumental title cards. Open settings with /wlyrics or /wl.</Description>
+    <Punchline>Leave glowing lyrics along your path.</Punchline>
+    <Tags>lyrics;music;overlay</Tags>
+    <DalamudApiLevel>15</DalamudApiLevel>
+    <ApplicableVersion>any</ApplicableVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="DalamudPackager" Version="15.0.0" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.Windows.CsWinRT" Version="2.2.0" PrivateAssets="all" GeneratePathProperty="true" />
+    <PackageDownload Include="Microsoft.Windows.SDK.NET.Ref" Version="[10.0.19041.57]" />
+    <InternalsVisibleTo Include="WorldLyrics.VisualTests" />
+    <HostAssembly Include="Dalamud;Dalamud.Bindings.ImGui;FFXIVClientStructs;InteropGenerator.Runtime" />
+    <Reference Include="@(HostAssembly)">
+      <HintPath>$(DalamudLibPath)\%(Identity).dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <None Update="LICENSE" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(PkgMicrosoft_Windows_CsWinRT)\LICENSE" Link="CsWinRT-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(PkgMicrosoft_Windows_CsWinRT)\NOTICE.txt" Link="CsWinRT-NOTICE.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="CheckDalamud" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(DalamudLibPath)\Dalamud.dll')" Text="Set DalamudLibPath to the XIVLauncherCN Dalamud 15.0.4.2 library directory." />
+  </Target>
+</Project>
