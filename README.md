@@ -159,7 +159,7 @@ dotnet run --project tools/VisualTests/VisualTests.csproj -c Release
 dotnet build -c Release -warnaserror "-p:DalamudLibPath=D:\build\Dalamud-15.0.4.2"
 ```
 
-默认引用路径为 ` %APPDATA%\XIVLauncherCN\addon\Hooks\15.0.4.2 `。命令行属性或同名环境变量 `DalamudLibPath` 可覆盖该路径，也支持 `DALAMUD_HOME`。发布包位于 `bin/Release/net10.0-windows/WorldLyrics/latest.zip`。手动安装包为 `dist/WorldLyrics-v0.2.12.zip`，兼容文件名 `dist/WorldLyrics-v0.1.0.zip` 与 `dist/WorldLyrics-v0.2.0.zip` 使用相同内容，将其中 `WorldLyrics/` 整个文件夹解压至自选位置，再在本地开发插件设置中选择其中的 DLL。
+默认引用路径为 ` %APPDATA%\XIVLauncherCN\addon\Hooks\15.0.4.2 `。命令行属性或同名环境变量 `DalamudLibPath` 可覆盖该路径，也支持 `DALAMUD_HOME`。发布包位于 `bin/Release/net10.0-windows/WorldLyrics/latest.zip`。手动安装包为 `dist/WorldLyrics-v0.2.13.zip`，兼容文件名 `dist/WorldLyrics-v0.1.0.zip` 与 `dist/WorldLyrics-v0.2.0.zip` 使用相同内容，将其中 `WorldLyrics/` 整个文件夹解压至自选位置，再在本地开发插件设置中选择其中的 DLL。
 
 The build uses the local CN libraries as references and embeds the MIT-licensed C#/WinRT projection runtime directly into `WorldLyrics.dll` (avoiding global `ComWrappers` registration conflicts across plugin reloads or other plugins). The Release ZIP includes the plugin, its manifest, and license notices. The Windows SDK, the game, Dalamud, music, lyrics and fonts are supplied separately by the host or selected providers.
 

@@ -22,7 +22,7 @@
     <Deterministic>true</Deterministic>
     <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
     <PathMap>$(MSBuildProjectDirectory)=WorldLyrics</PathMap>
-    <Version>0.2.12</Version>
+    <Version>0.2.13</Version>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
     <DalamudLibPath Condition="'$(DalamudLibPath)' == '' and '$(DALAMUD_HOME)' != ''">$(DALAMUD_HOME)</DalamudLibPath>
     <DalamudLibPath Condition="'$(DalamudLibPath)' == ''">$(APPDATA)\XIVLauncherCN\addon\Hooks\15.0.4.2</DalamudLibPath>
@@ -33,6 +33,7 @@
     <Tags>lyrics;music;overlay</Tags>
     <DalamudApiLevel>15</DalamudApiLevel>
     <ApplicableVersion>any</ApplicableVersion>
+    <IconUrl>https://raw.githubusercontent.com/LindomesFF/WorldLyrics/main/icon.png</IconUrl>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="DalamudPackager" Version="15.0.0" PrivateAssets="all" />

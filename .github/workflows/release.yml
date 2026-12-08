@@ -50,6 +50,7 @@ jobs:
           foreach ($key in 'DownloadLinkInstall','DownloadLinkUpdate','DownloadLinkTesting') {
             $plugin | Add-Member -NotePropertyName $key -NotePropertyValue $url -Force
           }
+          $plugin | Add-Member -NotePropertyName IconUrl -NotePropertyValue "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/main/icon.png" -Force
           $plugin | Add-Member -NotePropertyName LastUpdate -NotePropertyValue ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) -Force
           ConvertTo-Json -InputObject @($plugin) -Depth 10 | Set-Content -Encoding utf8NoBOM pluginmaster.json
           Copy-Item -LiteralPath "$out/WorldLyrics/latest.zip" -Destination WorldLyrics.zip
