@@ -2,6 +2,7 @@ using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using WorldLyrics.Media;
 using static WorldLyrics.Rendering.LocalFiles;
 
@@ -13,8 +14,7 @@ internal sealed record Stored(string Original, string? Translation, bool Instrum
 internal sealed class LyricLibrary : IDisposable
 {
     private const int Limit = 1024 * 1024;
-    private readonly HttpClient http = new(new HttpClientHandler { UseCookies = false })
-        { Timeout = TimeSpan.FromSeconds(10), MaxResponseContentBufferSize = Limit };
+    private readonly HttpClient http;
     private readonly SemaphoreSlim requests = new(1, 1);
     private readonly Dictionary<string, DateTimeOffset> backoff = [];
     private long lastRequest;
@@ -23,10 +23,12 @@ internal sealed class LyricLibrary : IDisposable
     private long cacheGeneration;
     public string DefaultDirectory { get; }
 
-    public LyricLibrary(string root)
+    public LyricLibrary(string root, HttpMessageHandler? handler = null)
     {
         DefaultDirectory = Path.Combine(root, "lrc");
         cache = Path.Combine(root, "lyrics-cache");
+        http = new(handler ?? new HttpClientHandler { UseCookies = false })
+            { Timeout = TimeSpan.FromSeconds(10), MaxResponseContentBufferSize = Limit };
         http.DefaultRequestHeaders.UserAgent.ParseAdd("WorldLyrics/0.1 (Dalamud)");
     }
 
@@ -232,29 +234,125 @@ internal sealed class LyricLibrary : IDisposable
         return (cut > 0 ? s[..cut] : s).Trim();
     }
 
-    private async Task<Stored?> FromLrclib(Track track, double duration, CancellationToken token)
+    private sealed class ArtistNames
     {
-        string query = "track_name=" + Uri.EscapeDataString(track.Title) +
-                       (string.IsNullOrWhiteSpace(track.Artist) ? "" : "&artist_name=" + Uri.EscapeDataString(track.Artist));
-        if (track.Album.Length != 0 && duration > 0 && !string.IsNullOrWhiteSpace(track.Artist))
+        public string Primary { get; private set; } = "";
+        public HashSet<string> Names { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public bool Annotated { get; private set; }
+
+        public ArtistNames(string raw)
         {
-            using var exact = await Fetch($"https://lrclib.net/api/get?{query}&album_name={Uri.EscapeDataString(track.Album)}&duration={(int)Math.Round(duration)}", token).ConfigureAwait(false);
-            if (exact != null && LrclibEntry(exact.RootElement) is { } hit) return hit;
+            var parents = new Stack<(char Closing, StringBuilder Text)>();
+            var text = new StringBuilder();
+            void FinishName()
+            {
+                string name = text.ToString().Trim();
+                text.Clear();
+                if (name.Length == 0) return;
+                Names.Add(name);
+                if (parents.Count == 0 && Primary.Length == 0) Primary = name;
+            }
+
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                char closing = c switch { '(' => ')', '（' => '）', '[' => ']', '【' => '】', _ => '\0' };
+                if (closing != '\0')
+                {
+                    Annotated = true;
+                    parents.Push((closing, text));
+                    text = new();
+                }
+                else if (parents.TryPeek(out var parent) && c == parent.Closing)
+                {
+                    FinishName();
+                    text = parents.Pop().Text;
+                }
+                else if (c is '/' or '／' or '、' or ',' or '，' or '&' or '＆')
+                    FinishName();
+                else if ((text.Length == 0 || char.IsWhiteSpace(raw[i - 1])) &&
+                         (raw.AsSpan(i).StartsWith("feat.", StringComparison.OrdinalIgnoreCase) ||
+                          raw.AsSpan(i).StartsWith("ft.", StringComparison.OrdinalIgnoreCase)))
+                {
+                    FinishName();
+                    i = raw.IndexOf('.', i);
+                }
+                else text.Append(c);
+            }
+            // Truncated or malformed metadata can still be queried literally.
+            if (parents.Count != 0)
+            {
+                Names.Clear();
+                Primary = raw.Trim();
+                Names.Add(Primary);
+            }
+            else FinishName();
         }
-        using var list = await Fetch("https://lrclib.net/api/search?" + query, token).ConfigureAwait(false);
-        if (list?.RootElement.ValueKind != JsonValueKind.Array) return null;
-        return SelectLrclib(list.RootElement, track, duration);
     }
 
-    internal static Stored? SelectLrclib(JsonElement songs, Track track, double duration)
+    private static IEnumerable<(string Title, string Artist)> Searches(Track track, ArtistNames artist, bool lrclib)
     {
-        bool hasArtist = !string.IsNullOrWhiteSpace(track.Artist);
+        if (string.IsNullOrWhiteSpace(track.Title)) yield break;
+        yield return (track.Title, track.Artist);
+        string title = BaseTitle(track.Title);
+        bool hasSubtitle = !Match(title, track.Title);
+        if (artist.Primary.Length == 0 || (!lrclib && !artist.Annotated && !hasSubtitle)) yield break;
+        if (!Match(track.Artist, artist.Primary)) yield return (track.Title, artist.Primary);
+        if (hasSubtitle) yield return (title, artist.Primary);
+    }
+
+    // A base-title search can return several recordings with identical durations.
+    // Use it to find candidates, then check the original SMTC title.
+    private static bool CompatibleTitle(string requested, string candidate)
+    {
+        if (Match(requested, candidate)) return true;
+        string title = BaseTitle(requested);
+        if (!Match(title, BaseTitle(candidate))) return false;
+        bool requestIsBare = Match(title, requested);
+        bool candidateIsBare = Match(title, candidate);
+        if (requestIsBare == candidateIsBare) return false;
+        string annotated = (requestIsBare ? candidate : requested).Trim();
+        return !VersionQualifier.IsMatch(annotated.AsSpan(title.Length));
+    }
+
+    private static readonly Regex VersionQualifier = new(
+        @"\b(ver(sion)?|chinese|korean|japanese|english|mandarin|cantonese|chn?|cn|kr|kor|jp|jpn|en|eng|live|remix|mix|edit|acoustic|instrumental|inst|remaster(ed)?|demo|karaoke)\b|[版語语]|버전|バージョン",
+        RegexOptions.NonBacktracking | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private static string LrclibQuery(string title, string artist) => "track_name=" + Uri.EscapeDataString(title) +
+        (string.IsNullOrWhiteSpace(artist) ? "" : "&artist_name=" + Uri.EscapeDataString(artist));
+
+    private async Task<Stored?> FromLrclib(Track track, double duration, CancellationToken token)
+    {
+        if (string.IsNullOrWhiteSpace(track.Title)) return null;
+        if (track.Album.Length != 0 && duration > 0 && !string.IsNullOrWhiteSpace(track.Artist))
+        {
+            string query = LrclibQuery(track.Title, track.Artist);
+            using var exact = await Fetch($"https://lrclib.net/api/get?{query}&album_name={Uri.EscapeDataString(track.Album)}&duration={(int)Math.Round(duration)}", token).ConfigureAwait(false);
+            if (exact != null && Match(Text(exact.RootElement, "trackName"), track.Title) &&
+                Match(Text(exact.RootElement, "artistName"), track.Artist) && LrclibEntry(exact.RootElement) is { } hit) return hit;
+        }
+        foreach (var (title, artist) in Searches(track, new(track.Artist), lrclib: true))
+        {
+            using var list = await Fetch("https://lrclib.net/api/search?" + LrclibQuery(title, artist), token).ConfigureAwait(false);
+            if (list?.RootElement.ValueKind != JsonValueKind.Array) return null;
+            if (SelectLrclib(list.RootElement, track, duration, artist, !Match(title, track.Title)) is { } hit) return hit;
+        }
+        return null;
+    }
+
+    internal static Stored? SelectLrclib(JsonElement songs, Track track, double duration,
+                                          string? queryArtist = null, bool allowBase = false)
+    {
+        string artist = queryArtist ?? track.Artist;
+        bool hasArtist = !string.IsNullOrWhiteSpace(artist);
         var candidates = songs.EnumerateArray()
-            .Where(x => Match(Text(x, "trackName"), track.Title) &&
-                        (!hasArtist || Match(Text(x, "artistName"), track.Artist)))
-            .Select(x => (Song: x, Delta: DurationDelta(x, duration, 1)))
-            .Where(c => c.Delta <= 4 || (hasArtist && c.Delta <= 15))
+            .Where(x => x.ValueKind == JsonValueKind.Object && (!hasArtist || Match(Text(x, "artistName"), artist)))
+            .Select(x => (Song: x, Exact: Match(Text(x, "trackName"), track.Title), Delta: DurationDelta(x, duration, 1)))
+            .Where(c => (c.Exact || (allowBase && CompatibleTitle(track.Title, Text(c.Song, "trackName")))) &&
+                        (c.Delta <= 4 || (c.Exact && hasArtist && c.Delta <= 15)))
             .OrderBy(c => c.Delta <= 4 ? 0 : c.Delta)
+            .ThenByDescending(c => c.Exact)
             .ThenByDescending(c => Match(Text(c.Song, "albumName"), track.Album));
         return candidates.Select(c => LrclibEntry(c.Song)).FirstOrDefault(hit => hit != null);
     }
@@ -276,40 +374,75 @@ internal sealed class LyricLibrary : IDisposable
 
     private async Task<Stored?> FromNetEase(Track track, double duration, CancellationToken token)
     {
-        var query = Uri.EscapeDataString((track.Title + " " + track.Artist).Trim());
-        using var search = await Fetch("https://music.163.com/api/search/get/web?type=1&limit=12&s=" + query, token).ConfigureAwait(false);
-        if (search == null || !search.RootElement.TryGetProperty("result", out var result) ||
-            !result.TryGetProperty("songs", out var songs) || songs.ValueKind != JsonValueKind.Array) return null;
-        foreach (long id in NetEaseCandidates(songs, track, duration))
+        var names = new ArtistNames(track.Artist);
+        foreach (var (title, artist) in Searches(track, names, lrclib: false))
         {
-            var fetched = await FetchNetEaseLyric(id, token).ConfigureAwait(false);
-            if (fetched != null) return fetched;
+            string query = Uri.EscapeDataString((title + " " + artist).Trim());
+            using var search = await Fetch($"https://music.163.com/api/search/get/web?type=1&limit={NetEaseLimit}&s=" + query, token).ConfigureAwait(false);
+            if (search?.RootElement.ValueKind != JsonValueKind.Object) return null;
+            if (!search.RootElement.TryGetProperty("result", out var result) ||
+                result.ValueKind != JsonValueKind.Object || !result.TryGetProperty("songs", out var songs) ||
+                songs.ValueKind != JsonValueKind.Array) continue;
+            var ids = NetEaseCandidates(songs, track, duration, names).Distinct().ToArray();
+            if (ids.Length == 0) continue;
+            foreach (long id in ids)
+            {
+                var fetched = await FetchNetEaseLyric(id, token).ConfigureAwait(false);
+                if (fetched != null) return fetched;
+            }
+            break;
         }
         return null;
     }
 
-    internal static IEnumerable<long> NetEaseCandidates(JsonElement songs, Track track, double duration)
+    private const int NetEaseLimit = 12;
+
+    private static bool ArtistMatches(JsonElement artist, ArtistNames wanted)
+    {
+        bool Matches(string value) => wanted.Names.Contains(value.Trim()) ||
+                                      wanted.Names.Overlaps(new ArtistNames(value).Names);
+        if (artist.ValueKind != JsonValueKind.Object) return false;
+        if (Matches(Text(artist, "name"))) return true;
+        foreach (var field in new[] { "alias", "trans" })
+        {
+            if (!artist.TryGetProperty(field, out var value)) continue;
+            if (value.ValueKind == JsonValueKind.String && Matches(value.GetString()!)) return true;
+            if (value.ValueKind == JsonValueKind.Array && value.EnumerateArray().Any(
+                    x => x.ValueKind == JsonValueKind.String && Matches(x.GetString()!))) return true;
+        }
+        return false;
+    }
+
+    internal static IEnumerable<long> NetEaseCandidates(JsonElement songs, Track track, double duration) =>
+        NetEaseCandidates(songs, track, duration, new ArtistNames(track.Artist));
+
+    private static IEnumerable<long> NetEaseCandidates(JsonElement songs, Track track, double duration, ArtistNames wanted)
     {
         long? closest = null;
         double best = double.PositiveInfinity;
         bool hasArtist = !string.IsNullOrWhiteSpace(track.Artist);
-        foreach (var song in songs.EnumerateArray())
+        var baseMatches = new List<long>();
+        foreach (var song in songs.EnumerateArray().Take(NetEaseLimit))
         {
             string name = Text(song, "name");
-            if (!Match(name, track.Title) && !Match(BaseTitle(name), BaseTitle(track.Title))) continue;
+            if (name.Length == 0 || !CompatibleTitle(track.Title, name)) continue;
             if (!song.TryGetProperty("artists", out var artists) || artists.ValueKind != JsonValueKind.Array) continue;
-            var names = artists.EnumerateArray().Select(a => Text(a, "name")).ToArray();
-            if (hasArtist &&
-                !names.Any(n => Match(n, track.Artist)) && !Match(string.Join(" / ", names), track.Artist)) continue;
-            if (!song.TryGetProperty("id", out var id) || !id.TryGetInt64(out long songId)) continue;
+            if (hasArtist && !artists.EnumerateArray().Any(a => ArtistMatches(a, wanted))) continue;
+            if (!song.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.Number || !id.TryGetInt64(out long songId)) continue;
             double delta = DurationDelta(song, duration, 1000);
-            if (delta <= 5) yield return songId;
-            else if (hasArtist && Match(name, track.Title) && delta <= 15 && delta < best)
+            bool exact = Match(name, track.Title);
+            if (delta <= 5)
+            {
+                if (exact) yield return songId;
+                else baseMatches.Add(songId);
+            }
+            else if (hasArtist && exact && delta <= 15 && delta < best)
             {
                 best = delta;
                 closest = songId;
             }
         }
+        foreach (long id in baseMatches) yield return id;
         if (closest.HasValue) yield return closest.Value;
     }
 

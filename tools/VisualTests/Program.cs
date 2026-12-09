@@ -25,6 +25,7 @@ static class Program
         Release023.Run();
         Release024.Run();
         Release0212.Run();
+        LyricLookupTests.Run();
         foreach (string linkedConfig in args)
         {
             using var catalog = new FontCatalog(linkedConfig);
