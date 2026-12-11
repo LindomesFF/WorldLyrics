@@ -7,7 +7,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: worldlyrics-release
+  group: worldlyrics-release-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -36,12 +36,15 @@ jobs:
           if ($dll.Count -ne 1 -or (Get-FileHash -LiteralPath $dll[0].FullName).Hash -ne 'D3A4FFD55935E55C1E2677D6DD1A27C89A84BD207C15645AA4FD169845B49276') { throw 'CN reference mismatch' }
           "DalamudLibPath=$($dll[0].DirectoryName)" >> $env:GITHUB_ENV
 
+      - name: Run visual tests
+        run: dotnet run --project tools/VisualTests/VisualTests.csproj -c Release
+
       - name: Build tag and generate repository index
         run: |
           $ErrorActionPreference = 'Stop'
           $ver = $env:GITHUB_REF_NAME.Substring(1)
           $repo = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
-          dotnet build WorldLyrics.csproj -c Release "-p:Version=$ver" "-p:RepoUrl=$repo" -warnaserror
+          dotnet build WorldLyrics.csproj -c Release --no-incremental "-p:Version=$ver" "-p:RepoUrl=$repo" -warnaserror
           if ($LASTEXITCODE) { throw 'Build failed' }
           $out = 'bin/Release/net10.0-windows'
           $plugin = Get-Content -Raw "$out/WorldLyrics.json" | ConvertFrom-Json
@@ -57,7 +60,7 @@ jobs:
           $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path WorldLyrics.zip))
           try {
             $entries = @($zip.Entries.FullName)
-            foreach ($required in 'WorldLyrics.dll','WorldLyrics.json','LICENSE','CsWinRT-LICENSE.txt','CsWinRT-NOTICE.txt') {
+            foreach ($required in 'WorldLyrics.dll','WorldLyrics.json','WorldLyrics.deps.json','LICENSE','CsWinRT-LICENSE.txt','CsWinRT-NOTICE.txt') {
               if ($required -notin $entries) { throw "Missing packaged file $required" }
             }
             if (@($entries | Where-Object { $_ -like '*.dll' -and $_ -notin @('WorldLyrics.dll') }).Count) { throw 'Unexpected dependency in release' }

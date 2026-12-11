@@ -66,10 +66,12 @@ internal readonly record struct Motion(Vector3 Offset, float Scale, float Roll, 
 }
 
 internal readonly record struct RippleField(Vector2 Contact, Vector2 Size, float Age, float Strength,
-                                           float Frequency, bool Impact, float Speed = 2.8f, float Curvature = 0)
+                                           float Frequency, bool Impact, float Speed = 2.8f, float Curvature = 0,
+                                           bool FishingBite = false)
 {
     internal const float Lifetime = 1.8f;
-    internal bool HasImpact => Impact && Age >= 0 && Age < Lifetime && Strength > 0;
+    internal const float BiteLifetime = 1.45f;
+    internal bool HasImpact => Impact && Age >= 0 && Age < (FishingBite ? BiteLifetime : Lifetime) && Strength > 0;
     internal bool Active => HasImpact || Curvature != 0;
     // Signed sagitta in metres. The centre stays fixed and both edges bend towards the readable face.
     internal float Bend(float u) => Curvature * Size.X * 0.16f * (2*u-1) * (2*u-1);
@@ -81,11 +83,20 @@ internal readonly record struct RippleField(Vector2 Contact, Vector2 Size, float
         if (!HasImpact || Age <= 0) return (bend, 0, Vector2.Zero);
         var delta = (uv - Contact) * Size;
         float radius = delta.Length();
-        float front = radius - Age * Speed;
-        float envelope = MathF.Sin(MathF.PI * Age / Lifetime) * MathF.Exp(-2.4f * front * front);
-        var (sin, crest) = MathF.SinCos(front * Frequency * MathF.Tau);
-        var shift = delta / Math.Max(0.08f, radius) * (0.018f * Strength * envelope * sin);
-        return (bend + 0.11f * Strength * envelope * crest,
-                Math.Clamp(0.48f * Strength * envelope * (0.55f + 0.45f * crest), 0, 1), shift);
+        float speed = FishingBite ? Math.Max(1.7f, Size.X * 0.54f) : Math.Max(0.25f, Speed);
+        float echoDelay = FishingBite ? 0.22f : Math.Clamp(0.48f / Math.Max(0.5f, Frequency), 0.12f, 0.36f);
+        float arrival = Age - radius / speed + (FishingBite ? 0f : 0.06f);
+        float onset = FishingBite ? 1f : Motion.Ease(Age / 0.06f, MotionCurve.Smooth);
+        float peaks = (BiteCrest(arrival) + 0.45f * BiteCrest(arrival - echoDelay)) * onset;
+        float fade = 1 - Motion.Ease(Age / (FishingBite ? BiteLifetime : Lifetime), MotionCurve.Smooth);
+        float weight = peaks * fade * Strength;
+        return (bend + 0.15f * weight, Math.Clamp(0.92f * weight, 0, 1),
+            delta / Math.Max(0.08f, radius) * (0.006f * weight));
+    }
+
+    private static float BiteCrest(float t)
+    {
+        if (t <= 0) return 0;
+        return t < 0.12f ? Motion.Ease(t / 0.12f, MotionCurve.Smooth) : MathF.Exp(-12f * (t - 0.12f));
     }
 }

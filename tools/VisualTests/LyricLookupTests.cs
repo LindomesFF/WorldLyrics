@@ -16,9 +16,31 @@ internal static class LyricLookupTests
 
     internal static void Run()
     {
+        LocalLyrics();
         ArtistsAndTitles();
         LrclibRequests();
         NetEaseRequests();
+        QqMusicRequests();
+        AppleMusicCompatibility();
+    }
+
+    private static void LocalLyrics()
+    {
+        var root = Directory.CreateTempSubdirectory("WorldLyrics-local-");
+        try
+        {
+            File.WriteAllText(Path.Combine(root.FullName, Machine.Title + ".lrc"), "[00:01]First\r[00:02]Second");
+            File.WriteAllText(Path.Combine(root.FullName, Machine.Title + ".zh.lrc"), "[00:01]一\r[00:02]二");
+            using var library = new LyricLibrary(root.FullName, new FixtureHttp());
+            Sheet Read(string path) => library.Find(Machine, 204, new Sources(path, false, false), default)
+                .GetAwaiter().GetResult();
+            Check(Read(root.FullName).Lines.SequenceEqual([new Line(1000, "First", "一"), new Line(2000, "Second", "二")]),
+                "local CR-only lyrics and translation preserve each timestamp");
+            string unc = $@"\\localhost\{root.FullName[0]}$" + root.FullName[2..];
+            foreach (string path in new[] { unc, @"\\?\" + root.FullName, @"\\.\" + root.FullName })
+                Check(Read(path).Lines.Length == 0, "local lookup rejects UNC and device paths: " + path);
+        }
+        finally { root.Delete(true); }
     }
 
     private static object Song(long id, string name, object artist, int seconds = 204) =>
@@ -66,6 +88,28 @@ internal static class LyricLookupTests
             Song(2, translated.Title, new { name = "EXO-M" }), Song(3, "Machine (Korean Ver.)", new { name = "EXO-M" }) });
         Check(LyricLibrary.NetEaseCandidates(titles, translated, 204).SequenceEqual([2L, 1L]),
               "full translated title wins within strict window");
+
+        var believer = new Track("Tencent.QQMusic", "Believer (Live|典藏)", "Grace Kinstler", "歌手2025 第4期");
+        var liveCandidates = JsonSerializer.SerializeToElement(new[] {
+            Song(10, "Believer", new { name = "Grace Kinstler" }, 206),
+            Song(11, "Believer (Remix)", new { name = "Grace Kinstler" }, 206),
+            Song(12, "Believer (Live)", new { name = "Grace Kinstler" }, 206),
+            Song(13, "Believer (live │ 典藏)", new { name = "Grace Kinstler" }, 206),
+            Song(14, "Believer [Live版]", new { name = "Grace Kinstler" }, 206),
+            Song(15, "Believer (Live|典藏)", new { name = "Grace Kinstler" }, 206) });
+        Check(LyricLibrary.NetEaseCandidates(liveCandidates, believer, 206).SequenceEqual([15L, 12L, 13L, 14L]),
+              "QQ Music Live|典藏 matches normalized live variants while still rejecting bare studio and remix");
+        Check(LyricLibrary.CompatibleTitle("晴天 (臻品母带)", "晴天") &&
+              LyricLibrary.CompatibleTitle("晴天 (典藏|全景声)", "晴天 (Hi-Res)") &&
+              !LyricLibrary.CompatibleTitle("晴天 (Live|臻品母带)", "晴天"),
+              "pure audio-edition tags strip cleanly without weakening live/version guards");
+        Check(LyricLibrary.CompatibleTitle("Song (Clean)", "Song") &&
+              LyricLibrary.CompatibleTitle("Song (Explicit)", "Song") &&
+              !LyricLibrary.CompatibleTitle("Song (Clean)", "Song (Explicit)"), "clean and explicit editions stay distinct");
+        Check(LyricLibrary.CompatibleTitle("Song - 2011 Remaster", "Song") &&
+              !LyricLibrary.CompatibleTitle("Song (feat. Guest - Live)", "Song"), "dash remaster and featured live version");
+        string oversized = new('a', 513);
+        Check(!LyricLibrary.CompatibleTitle(oversized, oversized), "exact titles over 512 units are rejected");
         Console.WriteLine("PASS  Artist separators, nested aliases, alias/trans, blank and 512-unit metadata, version and duration guards");
     }
 
@@ -143,6 +187,13 @@ internal static class LyricLookupTests
         Check(Find(Machine, false, http).Lines.Single().Original == "Machine" &&
               http.Paths.SequenceEqual([Query(Machine.Title, Machine.Artist), lyricPath + "25779047&lv=-1&tv=-1"]),
               "raw QQ Music query finds 25779047 with no fallback search");
+        http = new FixtureHttp(NeResults(Song(1, Machine.Title, new { name = "EXO-M" }),
+                Song(2, Machine.Title, new { name = "EXO-M" })),
+            JsonSerializer.Serialize(new { lrc = new { lyric = "Untimed text" } }),
+            JsonSerializer.Serialize(new { lrc = new { lyric = Lyric } }));
+        Check(Find(Machine, false, http).Lines.Single().Original == "Machine" &&
+              http.Paths.SequenceEqual([Query(Machine.Title, Machine.Artist), lyricPath + "1&lv=-1&tv=-1", lyricPath + "2&lv=-1&tv=-1"]),
+              "NetEase skips an untimed first candidate and returns the next timed lyric");
 
         var track = Machine with { Title = "Q & A? (Chinese ver.)", Artist = "A#B（译名）" };
         var songs = Enumerable.Range(1, 13).Select(i => Song(i, track.Title, new { name = "A#B" })).ToArray();
@@ -159,5 +210,108 @@ internal static class LyricLookupTests
         Check(Find(Machine with { Artist = "【】" }, false, http).Lines.Length == 0 && http.Paths.Count == 1,
               "empty primary artist never widens to an artist-free fallback");
         Console.WriteLine("PASS  NetEase QQ Music ID, encoded fallback order, duplicate IDs and fifteen-request limit");
+    }
+
+    private static void QqMusicRequests()
+    {
+        static string B64(string text) => Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(text));
+        static string QqSearch(params object[] list) =>
+            JsonSerializer.Serialize(new { req = new { data = new { body = new { song = new { list } } } } });
+        static object QqSong(string mid, string title, string artist, int interval = 206) =>
+            new { mid, name = "Believer", title, interval, singer = new[] { new { name = artist } } };
+
+        var believer = new Track("Tencent.QQMusic", "Believer (Live|典藏)", "Grace Kinstler", "歌手2025 第4期");
+        string lrc = "[00:01.00]First things first\n[00:03.50]I'mma say all the words";
+        string trans = "[00:01.00]//\n[00:03.50]我要把心里话全说出来";
+        var http = new FixtureHttp(
+            QqSearch(
+                QqSong("bad/mid?x=1", "Believer (Live|典藏)", "Grace Kinstler"),
+                QqSong("untimed", "Believer (Live|典藏)", "Grace Kinstler"),
+                QqSong("003GfHCJ1LDwXU", "Believer (Live)", "Grace Kinstler")),
+            JsonSerializer.Serialize(new { retcode = 0, lyric = B64("Untimed text") }),
+            JsonSerializer.Serialize(new { retcode = 0, lyric = B64(lrc), trans = B64(trans) }));
+
+        var root = Directory.CreateTempSubdirectory("WorldLyrics-qqlookup-");
+        try
+        {
+            using var library = new LyricLibrary(root.FullName, http);
+            var sheet = library.Find(believer, 206, new Sources(root.FullName, Lrclib: true, NetEase: true, QqMusic: true), default)
+                .GetAwaiter().GetResult();
+            Check(sheet.Source == "QQ 音乐" && sheet.Lines.Length == 2 &&
+                  sheet.Lines[0].Translation == "" && sheet.Lines[1].Translation == "我要把心里话全说出来" &&
+                  http.Paths.SequenceEqual(["/cgi-bin/musicu.fcg",
+                      "/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=untimed&format=json&g_tk=5381",
+                      "/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=003GfHCJ1LDwXU&format=json&g_tk=5381"]),
+                  "QQ Music skips unsafe mids and untimed lyrics, decodes the next match and strips // placeholders");
+        }
+        finally { root.Delete(true); }
+
+        var instHttp = new FixtureHttp(
+            QqSearch(QqSong("002WFXai3iFxvy", "Summer (PIANO VER.)", "Joe Hisaishi", 200)),
+            JsonSerializer.Serialize(new { retcode = 0, lyric = B64("[00:00:00]此歌曲为没有填词的纯音乐，请您欣赏") }));
+        var instRoot = Directory.CreateTempSubdirectory("WorldLyrics-qqinst-");
+        try
+        {
+            using var library = new LyricLibrary(instRoot.FullName, instHttp);
+            var sheet = library.Find(new Track("QQMusic.exe", "Summer (PIANO VER.)", "Joe Hisaishi", ""), 200,
+                new Sources(instRoot.FullName, Lrclib: false, NetEase: false, QqMusic: true), default).GetAwaiter().GetResult();
+            Check(sheet.Instrumental && sheet.Lines.Length == 0 && sheet.Source == "QQ 音乐",
+                  "QQ Music instrumental notice parses as pure instrumental");
+        }
+        finally { instRoot.Delete(true); }
+
+        var spotifyHttp = new FixtureHttp(LrResults(LrSong("Believer", "Imagine Dragons")));
+        var spRoot = Directory.CreateTempSubdirectory("WorldLyrics-sporder-");
+        try
+        {
+            using var library = new LyricLibrary(spRoot.FullName, spotifyHttp);
+            var sheet = library.Find(new Track("Spotify.exe", "Believer", "Imagine Dragons", ""), 204,
+                new Sources(spRoot.FullName, Lrclib: true, NetEase: false, QqMusic: true), default).GetAwaiter().GetResult();
+            Check(sheet.Source == "LRCLIB" && spotifyHttp.Paths.Count == 1,
+                  "non-QQMusic players still query LRCLIB before QQ Music");
+        }
+        finally { spRoot.Delete(true); }
+
+        Console.WriteLine("PASS  QQ Music search/Base64 lyrics, // placeholder stripping, instrumental notice and player-aware priority");
+    }
+
+    private static void AppleMusicCompatibility()
+    {
+        var split = MediaMonitor.BuildTrack("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App",
+            "Stay (feat. Justin Bieber)", "The Kid LAROI \u2014 F*CK LOVE 3: OVER YOU", "");
+        Check(split is { Artist: "The Kid LAROI", Album: "F*CK LOVE 3: OVER YOU" },
+              "Apple Music Windows SMTC Artist — Album split into dedicated fields");
+
+        var dedup = MediaMonitor.BuildTrack("AppleMusic.exe",
+            "Cruel Summer", "Taylor Swift \u2014 Lover", "Lover");
+        Check(dedup is { Artist: "Taylor Swift", Album: "Lover" },
+              "Apple Music redundant Artist — Album suffix stripped when AlbumTitle is also set");
+
+        var nonApple = MediaMonitor.BuildTrack("Spotify.exe",
+            "Song", "Artist \u2014 Project", "");
+        Check(nonApple is { Artist: "Artist \u2014 Project", Album: "" },
+              "non-Apple-Music players keep literal em-dash artist strings untouched");
+
+        Check(LyricLibrary.CompatibleTitle("Stay (feat. Justin Bieber)", "Stay") &&
+              LyricLibrary.CompatibleTitle("Stay (feat. A / B)", "Stay [ft. A / B]") &&
+              LyricLibrary.CompatibleTitle("Bohemian Rhapsody (2011 Remaster)", "Bohemian Rhapsody") &&
+              LyricLibrary.CompatibleTitle("Let It Be [Remastered 2009]", "Let It Be (2015 Digital Remaster)") &&
+              !LyricLibrary.CompatibleTitle("Bohemian Rhapsody (Live) [2011 Remaster]", "Bohemian Rhapsody") &&
+              !LyricLibrary.CompatibleTitle("Song (Japanese Remaster)", "Song"),
+              "feat. and pure Remaster tags match base titles without weakening live or language guards");
+
+        var http = new FixtureHttp("{}", "[]", LrResults(LrSong("Stay", "The Kid LAROI, Justin Bieber", "[00:01]Stay")));
+        var root = Directory.CreateTempSubdirectory("WorldLyrics-apple-");
+        try
+        {
+            using var library = new LyricLibrary(root.FullName, http);
+            var sheet = library.Find(split!, 204, new Sources(root.FullName, Lrclib: true, NetEase: false, QqMusic: false), default)
+                .GetAwaiter().GetResult();
+            Check(sheet.Source == "LRCLIB" && sheet.Lines.Single().Original == "Stay",
+                  "cleaned Apple Music track matches multi-artist bare-title LRCLIB entry");
+        }
+        finally { root.Delete(true); }
+
+        Console.WriteLine("PASS  Apple Music SMTC Artist—Album split, feat./Remaster compatibility and multi-artist LRCLIB lookup");
     }
 }

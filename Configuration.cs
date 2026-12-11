@@ -15,6 +15,35 @@ public enum SpawnMode
 }
 
 public enum WorldAnchorMode { World, Elastic, Stage }
+
+public sealed class BoardOptions
+{
+    public bool Enabled, LeftShoulder, FacePlayerHeading, AutoOrbit, ShowBar, DepthOcclusion;
+    public float Side = 0.95f, Forward = -0.35f, Height = 1.65f;
+    public float Scale = 1, TextScale = 1, RingOpacity = 0.75f;
+    internal static readonly Vector3 Champagne = new(0.93f, 0.84f, 0.70f), Silver = new(0.89f, 0.94f, 1);
+    public Vector3 RingColor = Champagne, CoreColor = Silver;
+
+    internal bool Migrate()
+    {
+        bool changed = Configuration.RepairNumber(ref Side, 0.2f, 3, 0.95f);
+        changed |= Configuration.RepairNumber(ref Forward, -3, 3, -0.35f);
+        changed |= Configuration.RepairNumber(ref Height, 0.3f, 3.5f, 1.65f);
+        changed |= Configuration.RepairNumber(ref Scale, 0.5f, 2, 1);
+        changed |= Configuration.RepairNumber(ref TextScale, 0.5f, 2, 1);
+        changed |= Configuration.RepairNumber(ref RingOpacity, 0, 1, 0.75f);
+        changed |= RepairColor(ref RingColor, Champagne);
+        changed |= RepairColor(ref CoreColor, Silver);
+        return changed;
+    }
+
+    private static bool RepairColor(ref Vector3 color, Vector3 fallback)
+    {
+        bool changed = Configuration.RepairNumber(ref color.X, 0, 1, fallback.X);
+        changed |= Configuration.RepairNumber(ref color.Y, 0, 1, fallback.Y);
+        return Configuration.RepairNumber(ref color.Z, 0, 1, fallback.Z) || changed;
+    }
+}
 public enum EntryEffect { SmoothFade = 0, FloatUp = 1, StarGather = 2, Custom = 3, SweepReveal = 4 }
 public enum InstrumentalMode { Title, Pattern, Both }
 public enum PatternSource { FollowParticles, RandomGeometry, BuiltIn, LocalPng }
@@ -27,7 +56,11 @@ public sealed record StylePreset(string Name, VisualStyle Style);
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
-    internal const int CurrentVersion = 9;
+    internal const int CurrentVersion = 13;
+    public BoardOptions Board = new();
+    public Gallery.GalleryOptions Gallery = new();
+    internal bool AnyLayerEnabled => Enabled || Board.Enabled || Gallery.Enabled;
+    internal bool AnyDepthOcclusion => DepthOcclusion || Gallery.DepthOcclusion || Board.DepthOcclusion;
     public int Version { get; set; } = CurrentVersion;
     public bool Enabled = true, HideInDuty = true, CameraHeading;
     public bool HideInCutscene = true, HideInCombat;
@@ -38,8 +71,12 @@ public sealed class Configuration : IPluginConfiguration
         !(HideInDuty && duty || HideInCutscene && cutscene || HideInCombat && combat);
 
     public bool OccludeByGameWindows = true;
+    public bool DepthOcclusion;
     public bool EnableGPose = true;
     public bool GPoseFreeze = true;
+    public bool LifestyleEffects;
+    public bool CraftEffects = true, FishingEffects = true, GatheringEffects = true;
+    public InteractionMode HqCelebration = InteractionMode.Shatter;
     public SpawnMode Placement = SpawnMode.ForwardFan;
     public float Distance = 14, Elevation = 1.38f, TextHeight = 0.85f;
     public float RandomSpreadDeg = 55f, RandomDistanceRange = 3.5f, RandomElevationRange = 0.55f;
@@ -63,6 +100,7 @@ public sealed class Configuration : IPluginConfiguration
     public PoseSplit Split = PoseSplit.Auto;
     public PoseFormation Formation = PoseFormation.Multiline;
     public List<StylePreset> CustomPresets = [];
+    public List<string> RemovedBuiltIns = [];
     private const string DefaultPreset = "海盐奶霜狼";
     public string PresetName = DefaultPreset;
 
@@ -92,8 +130,12 @@ public sealed class Configuration : IPluginConfiguration
         });
 
     internal static bool SameName(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+    internal bool IsBuiltInRemoved(string name) => RemovedBuiltIns.Exists(n => SameName(n, name));
+    internal IEnumerable<StylePreset> ActivePresets => BuiltIns.Where(b => !IsBuiltInRemoved(b.Name)).Concat(CustomPresets);
+
     internal StylePreset? FindPreset(string name) =>
-        Array.Find(BuiltIns, p => SameName(p.Name, name)) ?? CustomPresets.Find(p => SameName(p.Name, name));
+        Array.Find(BuiltIns, p => !IsBuiltInRemoved(p.Name) && SameName(p.Name, name)) ??
+        CustomPresets.Find(p => SameName(p.Name, name));
 
     internal bool ApplyPreset(string name)
     {
@@ -106,7 +148,8 @@ public sealed class Configuration : IPluginConfiguration
     internal bool SavePreset(string name)
     {
         name = name.Trim();
-        if (!StyleLimits.Fits(name, 128, 512) || name.Length == 0 || Array.Exists(BuiltIns, p => SameName(p.Name, name))) return false;
+        if (!StyleLimits.Fits(name, 128, 512) || name.Length == 0 ||
+            Array.Exists(BuiltIns, p => !IsBuiltInRemoved(p.Name) && SameName(p.Name, name))) return false;
         int index = CustomPresets.FindIndex(p => SameName(p.Name, name));
         var preset = new StylePreset(name, VisualStyle.Capture(this));
         if (index < 0) CustomPresets.Add(preset);
@@ -117,13 +160,23 @@ public sealed class Configuration : IPluginConfiguration
 
     internal bool DeletePreset(string name)
     {
+        name = name.Trim();
+        bool removed = false;
         int index = CustomPresets.FindIndex(p => SameName(p.Name, name));
-        if (index < 0) return false;
-        CustomPresets.RemoveAt(index);
-        if (SameName(PresetName, name)) PresetName = "";
-        return true;
+        if (index >= 0)
+        {
+            CustomPresets.RemoveAt(index);
+            removed = true;
+        }
+        if (Array.Find(BuiltIns, p => SameName(p.Name, name)) is { } builtIn && !IsBuiltInRemoved(builtIn.Name))
+        {
+            RemovedBuiltIns.Add(builtIn.Name);
+            removed = true;
+        }
+        if (removed && SameName(PresetName, name)) PresetName = "";
+        return removed;
     }
-    public bool UseLrclib = true, UseNetEase, Translation = true;
+    public bool UseLrclib = true, UseNetEase, UseQqMusic, Translation = true;
     public string LrcDirectory = "";
     public int OffsetMs;
     public bool Atmosphere = true, Repeat = true, AmbientStars = true;
@@ -140,15 +193,33 @@ public sealed class Configuration : IPluginConfiguration
 
     public bool Migrate()
     {
-        bool repaired = CustomPresets == null;
+        bool repaired = CustomPresets == null || RemovedBuiltIns == null;
+        if (PresetName == null) { PresetName = ""; repaired = true; }
+        if (Font == null) { Font = VisualStyle.DefaultFont; repaired = true; }
+        if (LrcDirectory == null) { LrcDirectory = ""; repaired = true; }
+        if (TitleFormat == null) { TitleFormat = "♪ {title} — {artist}"; repaired = true; }
+        if (PatternTexture == null) { PatternTexture = ""; repaired = true; }
+        if (Board == null) { Board = new(); repaired = true; }
+        if (Gallery == null) { Gallery = new(); repaired = true; }
+        repaired |= Board.Migrate();
+        repaired |= Gallery.Migrate();
         CustomPresets ??= [];
+        RemovedBuiltIns ??= [];
         repaired |= CustomPresets.RemoveAll(p => p?.Style == null || string.IsNullOrWhiteSpace(p.Name) || !StyleLimits.Fits(p.Name, 128, 512)) > 0;
+        repaired |= RemovedBuiltIns.RemoveAll(n => string.IsNullOrWhiteSpace(n) || !Array.Exists(BuiltIns, b => SameName(b.Name, n))) > 0;
+        for (int i = RemovedBuiltIns.Count - 1; i >= 0; i--)
+            if (RemovedBuiltIns.FindIndex(n => SameName(n, RemovedBuiltIns[i])) < i)
+            {
+                RemovedBuiltIns.RemoveAt(i);
+                repaired = true;
+            }
         if (Dynamics == null) { Dynamics = new(); repaired = true; }
         if (Raster == null) { Raster = new(); repaired = true; }
-        if (PresetName is "星辉冷白" or "幽紫魅影" or "冰蓝霓虹" or "映画暖金" or "极简纯白" &&
+        if ((PresetName is "星辉冷白" or "幽紫魅影" or "冰蓝霓虹" or "映画暖金" or "极简纯白" ||
+             PresetName.Length != 0 && IsBuiltInRemoved(PresetName)) &&
             !CustomPresets.Exists(p => SameName(p.Name, PresetName)))
         {
-            PresetName = ""; // Keep the saved appearance, including manual changes to an old built-in.
+            PresetName = ""; // Keep the saved appearance, including manual changes to an old or deleted built-in.
             repaired = true;
         }
         if (Placement == SpawnMode.WakeTrail) { Placement = SpawnMode.TrailPath; repaired = true; }
@@ -157,6 +228,11 @@ public sealed class Configuration : IPluginConfiguration
         repaired |= RepairNumber(ref Distance, 3, 35, 14);
         repaired |= RepairNumber(ref Elevation, 0.2f, 8, 1.38f);
         repaired |= RepairNumber(ref ShatterStrength, 0.25f, 2, 1);
+        if (HqCelebration is not (InteractionMode.Shatter or InteractionMode.Meteor))
+        {
+            HqCelebration = InteractionMode.Shatter;
+            repaired = true;
+        }
         if (Anchor is not (PoseAnchorKind.Camera or PoseAnchorKind.Player)) { Anchor = PoseAnchorKind.Camera; repaired = true; }
         if (!Enum.IsDefined(Formation)) { Formation = PoseFormation.Multiline; repaired = true; }
         if (!Enum.IsDefined(Split)) { Split = PoseSplit.Auto; repaired = true; }
@@ -197,7 +273,7 @@ public sealed class Configuration : IPluginConfiguration
         return true;
     }
 
-    private static bool RepairNumber(ref float value, float min, float max, float fallback)
+    internal static bool RepairNumber(ref float value, float min, float max, float fallback)
     {
         float bounded = float.IsFinite(value) ? Math.Clamp(value, min, max) : fallback;
         if (bounded == value) return false;

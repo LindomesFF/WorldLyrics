@@ -22,16 +22,18 @@
     <Deterministic>true</Deterministic>
     <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
     <PathMap>$(MSBuildProjectDirectory)=WorldLyrics</PathMap>
-    <Version>0.2.14</Version>
+    <Version>0.3.0</Version>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
     <DalamudLibPath Condition="'$(DalamudLibPath)' == '' and '$(DALAMUD_HOME)' != ''">$(DALAMUD_HOME)</DalamudLibPath>
-    <DalamudLibPath Condition="'$(DalamudLibPath)' == ''">$(APPDATA)\XIVLauncherCN\addon\Hooks\15.0.4.2</DalamudLibPath>
+    <DalamudLibPath Condition="'$(DalamudLibPath)' == '' and Exists('$(APPDATA)\XIVLauncherCN\addon\Hooks\15.0.4.2\Dalamud.dll')">$(APPDATA)\XIVLauncherCN\addon\Hooks\15.0.4.2</DalamudLibPath>
+    <DalamudLibPath Condition="'$(DalamudLibPath)' == ''">$(APPDATA)\XIVLauncherCN\addon\Hooks\dev</DalamudLibPath>
     <Name>WorldLyrics</Name>
     <Author>Lindomes</Author>
-    <Description>World-space synchronized lyrics and instrumental title cards. Open settings with /wlyrics or /wl.</Description>
-    <Punchline>Leave glowing lyrics along your path.</Punchline>
-    <Tags>lyrics;music;overlay</Tags>
+    <Description>World-space synchronized lyrics, instrumental title cards, and floating image gallery. Open settings with /wlyrics or /wl.</Description>
+    <Punchline>Leave glowing lyrics and floating images along your path.</Punchline>
+    <Tags>lyrics;gallery;music;overlay</Tags>
     <DalamudApiLevel>15</DalamudApiLevel>
+    <DefineConstants Condition="'$(WorldLyricsDepthOcclusion)' != 'false'">$(DefineConstants);WORLDLYRICS_DEPTH</DefineConstants>
     <ApplicableVersion>any</ApplicableVersion>
     <IconUrl>https://raw.githubusercontent.com/LindomesFF/WorldLyrics/main/icon.png</IconUrl>
   </PropertyGroup>
@@ -41,6 +43,10 @@
     <PackageDownload Include="Microsoft.Windows.SDK.NET.Ref" Version="[10.0.19041.57]" />
     <InternalsVisibleTo Include="WorldLyrics.VisualTests" />
     <HostAssembly Include="Dalamud;Dalamud.Bindings.ImGui;FFXIVClientStructs;InteropGenerator.Runtime" />
+    <HostAssembly Include="TerraFX.Interop.Windows" Condition="'$(WorldLyricsDepthOcclusion)' != 'false'" />
+    <EmbeddedResource Include="Core\DepthOcclusion\DepthPlane.hlsl" Condition="'$(WorldLyricsDepthOcclusion)' != 'false'" />
+    <Compile Remove="Core\DepthOcclusion\*.cs" Condition="'$(WorldLyricsDepthOcclusion)' == 'false'" />
+    <Compile Include="Core\DepthOcclusion\DepthOcclusionRenderer.cs" Condition="'$(WorldLyricsDepthOcclusion)' == 'false'" />
     <Reference Include="@(HostAssembly)">
       <HintPath>$(DalamudLibPath)\%(Identity).dll</HintPath>
       <Private>false</Private>
@@ -50,6 +56,6 @@
     <None Include="$(PkgMicrosoft_Windows_CsWinRT)\NOTICE.txt" Link="CsWinRT-NOTICE.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <Target Name="CheckDalamud" BeforeTargets="ResolveAssemblyReferences">
-    <Error Condition="!Exists('$(DalamudLibPath)\Dalamud.dll')" Text="Set DalamudLibPath to the XIVLauncherCN Dalamud 15.0.4.2 library directory." />
+    <Error Condition="!Exists('$(DalamudLibPath)\Dalamud.dll')" Text="Set DalamudLibPath to the XIVLauncherCN Dalamud library directory." />
   </Target>
 </Project>

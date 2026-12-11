@@ -2,7 +2,18 @@ namespace WorldLyrics;
 
 internal enum FillMode { Solid, Gradient, Rainbow }
 
-public enum DecorationKind { None, Rules, Ruler, SoftBar }
+public enum DecorationKind
+{
+    None = 0,
+    Rules = 1, // Legacy retired simple decoration; repaired to None.
+    Ruler = 2, // Legacy retired simple decoration; repaired to None.
+    SoftBar = 3, // Legacy retired simple decoration; repaired to None.
+    OrbitalSingle = 4,
+    OnsetSingle = 5,
+    OrbitalDual = 6,
+    TuningPinDual = 7,
+    ResonanceDual = 8,
+}
 
 [Serializable]
 public sealed record RasterStyle
@@ -41,6 +52,13 @@ public sealed record RasterStyle
         Gradient = mode == FillMode.Gradient, Rainbow = mode == FillMode.Rainbow,
     };
 
+    internal static bool IsActiveDecoration(DecorationKind kind) =>
+        kind is DecorationKind.None or (>= DecorationKind.OrbitalSingle and <= DecorationKind.ResonanceDual);
+
+    internal static DecorationKind SanitizeDecoration(DecorationKind kind, bool repair) =>
+        IsActiveDecoration(kind) ? kind :
+        Enum.IsDefined(kind) || repair ? DecorationKind.None : throw new FormatException();
+
     internal RasterStyle Checked(bool repair = false) => this with
     {
         Gradient = Gradient && !Rainbow,
@@ -58,7 +76,7 @@ public sealed record RasterStyle
         ShadowX = StyleLimits.Number(ShadowX, -20, 20, repair),
         ShadowY = StyleLimits.Number(ShadowY, -20, 20, repair),
         ShadowOpacity = StyleLimits.Number(ShadowOpacity, 0, 1, repair),
-        Decoration = Enum.IsDefined(Decoration) ? Decoration : repair ? DecorationKind.None : throw new FormatException(),
+        Decoration = SanitizeDecoration(Decoration, repair),
         DecorationColor = StyleLimits.Rgb(DecorationColor, repair),
         DecorationWidth = StyleLimits.Number(DecorationWidth, 0.5f, 12, repair),
         DecorationRadius = StyleLimits.Number(DecorationRadius, 0, 32, repair),

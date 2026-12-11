@@ -43,6 +43,7 @@ internal static class Release022
             Release025.Run(list);
             Release026.Run(list);
             MeteorTests.Run(list);
+            AdaptiveWorldTests.Run(list);
             ImGui.EndFrame();
         }
         finally { ImGui.DestroyContext(); }

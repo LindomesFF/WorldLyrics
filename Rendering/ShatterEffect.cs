@@ -78,7 +78,9 @@ internal sealed class ShatterEffect
 {
     public const float BodyLifetime = 0.42f, Lifetime = 1.45f;
     private readonly record struct Mote(Vector3 Start, Vector3 Velocity, float Radius, float Phase, float Life);
-    private readonly Mote[] motes = new Mote[52];
+    internal const int FullCount = 52, HqCount = 40;
+    private readonly Mote[] motes = new Mote[FullCount];
+    internal int MoteCount { get; private set; }
     private readonly CrystalMesh crystal = new();
     internal bool IsCrystal { get; private set; }
     internal bool IsMeteor { get; private set; }
@@ -95,7 +97,8 @@ internal sealed class ShatterEffect
 
     public void Start(in PlanePose pose, float halfWidth, float halfHeight, Vector3 contact,
                       Vector3 playerVelocity, float strength, float alpha, double now, IDalamudTextureWrap texture, Ink ink, int seed, Vector3 vertical,
-                      DynamicStyle? style = null, bool mirrorUv = false, float rowSplit = 0, Vector3? outward = null)
+                      DynamicStyle? style = null, bool mirrorUv = false, float rowSplit = 0, Vector3? outward = null,
+                      int moteCount = FullCount, float spread = 1)
     {
         gravityUp = vertical;
         Born = now;
@@ -107,6 +110,7 @@ internal sealed class ShatterEffect
         startAlpha = alpha;
         IsCrystal = style?.Interaction == InteractionMode.Crystal;
         IsMeteor = style?.Interaction == InteractionMode.Meteor;
+        MoteCount = IsMeteor || IsCrystal ? 0 : Math.Clamp(moteCount, 0, FullCount);
         if (IsMeteor)
         {
             Meteor = new(pose, halfWidth, contact, outward ?? -pose.Normal, vertical, seed);
@@ -127,14 +131,14 @@ internal sealed class ShatterEffect
         float impactX = Math.Clamp(Vector3.Dot(contact - pose.Center, pose.Right), -halfWidth, halfWidth);
         float impactY = Math.Clamp(Vector3.Dot(contact - pose.Center, pose.Up), -halfHeight, halfHeight);
 
-        for (int i = 0; i < motes.Length; ++i)
+        for (int i = 0; i < MoteCount; ++i)
         {
             // Stratify across the whole line, then pull samples towards the impact point.
-            float target = ((i + Rand()) / motes.Length * 2f - 1f) * halfWidth;
+            float target = ((i + Rand()) / MoteCount * 2f - 1f) * halfWidth;
             float fraction = MathF.Sqrt(Rand());
             if ((i & 3) != 0) fraction = Rand() * Rand();
-            float x = impactX + (target - impactX) * fraction;
-            float y = float.Lerp(impactY, (2f * Rand() - 1f) * halfHeight, 0.35f + 0.65f * Rand());
+            float x = impactX + (target - impactX) * fraction * spread;
+            float y = float.Lerp(impactY, (2f * Rand() - 1f) * halfHeight, (0.35f + 0.65f * Rand()) * spread);
             float side = target >= impactX ? 1 : -1;
             var velocity = forward * Math.Min(speed, 12f) * (0.17f + 0.25f * Rand())
                          + pose.Right * side * (0.45f + 1.45f * Rand())
@@ -182,7 +186,7 @@ internal sealed class ShatterEffect
     {
         // Integrated exponential drag makes repeated clip passes and frozen frames identical.
         float travel = Travel(age);
-        foreach (ref readonly var mote in motes.AsSpan())
+        foreach (ref readonly var mote in motes.AsSpan(0, MoteCount))
         {
             if (age >= mote.Life) continue;
             var pos = DustPosition(mote, age, travel);
@@ -195,7 +199,9 @@ internal sealed class ShatterEffect
             var screen = camera.Screen(clip);
             if (!PerspectivePlane.SafeScreen(camera, screen)) continue;
             float radius = ParticleBrush.BaseRadius(clip.Z, camera.HalfSize.Y) * mote.Radius;
+            int start = list.VtxBuffer.Size;
             brush.Draw(list, screen, radius, alpha);
+            DepthCapture.RecordUniform(list, start, clip.Z);
         }
     }
 }

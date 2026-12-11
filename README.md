@@ -19,7 +19,7 @@ WorldLyrics places synchronized lyrics along your path in Final Fantasy XIV. Eac
 - **网易云音乐与其他播放器**　插件通过 Windows 系统媒体控制（SMTC）读取当前曲目与时间轴。浏览器网页版（Edge / Chrome / Firefox）、Spotify、Apple Music、QQ 音乐可直接识别；网易云音乐 PC 客户端 3.x 若未内置系统媒体推送，可使用网页版或搭配 BetterNCM 的 SMTC 插件（如 `InfLink-rs`）开启后切一次歌即可识别。
 - **进度校正**　插件用 SMTC 的位置和最后更新时间校准，并在两次上报间按播放速率用单调时钟推算。暂停时停止推进，拖动进度条时重新定位。偏移范围为 ±5000 ms，正数让歌词提前出现。
 - **本地 LRC**　在「音乐与歌词」中查看默认目录或填写自选目录。保存 UTF-8 编码的 `艺术家 - 曲名.lrc` 或 `曲名.lrc`，前者优先。中文翻译用同名的 `.zh.lrc`，按时间戳对齐。Windows 文件名中的非法字符替换成下划线。放入文件后点击「重新读取当前歌词」即可生效。
-- **在线来源**　本地文件优先，然后查询 LRCLIB（默认开）和网易云公开接口（默认关）。在线查询会将匹配所需的歌曲信息发给相应服务。若未获取歌词，时长修正超过 2 秒时最多重查两次，空结果也会有限退避重试两次。两源先按原严格时长匹配，曲名和歌手一致时可回退到相差 15 秒以内的最近版本。插件识别纯音乐标记，支持双语歌词并处理请求限流，检索失败时使用纯音乐展示设置。两个在线来源都关闭时可只用本地文件。[LRCLIB API](https://lrclib.net/docs)
+- **在线来源**　本地文件优先，可选在线来源包括 LRCLIB（默认开）、网易云和 QQ 音乐公开接口（均默认关）。QQ 音乐播放时优先查询已启用的 QQ 音乐接口。在线查询会将匹配所需的歌曲信息发给相应服务。若未获取歌词，时长修正超过 2 秒时最多重查两次，空结果也会有限退避重试两次。各来源先按原严格时长匹配，曲名和歌手一致时可回退到相差 15 秒以内的最近版本。插件识别纯音乐标记，支持双语歌词并处理请求限流，检索失败时使用纯音乐展示设置。关闭全部三个在线来源后仅检索本地文件。[LRCLIB API](https://lrclib.net/docs)
 - **缓存**　成功匹配的在线结果保存在插件配置目录的 `lyrics-cache` 中，最多 256 项，有效期 30 天。在「音乐与歌词」点击「清理歌词缓存」可手动删除旧缓存，本地 LRC 和当前显示的歌词会保留。可选择 Windows 字体，也可将单个不超过 30 MiB 的 TTF / OTF 放入插件配置目录的 `fonts/` 顶层，在「字体与双语排版」刷新后选择带 `[本地]` 前缀的字体。位图按需生成，纹理缓存上限为 32 项、32 MiB，普通换曲与卸载时释放，飞散结束后解除对应纹理的占用。
 - **氛围模式**　支持 `{title}`、`{artist}`、`{album}`。首次识别后显示标题，默认每 32 秒或累计移动 75 米重现一次。可分别关闭重现、移动触发及氛围星光。「纯音乐展示模式」默认仅显示曲名。「仅飘图案」和「曲名 + 图案」复用世界空间的生成、动效与碰撞设置。图案默认每 4.5 秒生成一次，尺寸为当前字号的 1.5 倍，可跟随字幕粒子、随机或指定内置形状，也可选择 `particles/` 中的 PNG。
 
@@ -109,7 +109,7 @@ Use 64-bit Windows with XIVLauncherCN and Dalamud **15.0.4.2 / API 15**. Buildin
 - Enable **SMTC / system media controls** under General → System in the NetEase Cloud Music desktop client and switch tracks once. Check the detected track and time in settings. QQ Music, Spotify and browsers work when they publish the current Windows media session.
 - SMTC events update the track, playback state and timeline. LastUpdatedTime and a monotonic clock interpolate sparse reports at the player's playback rate. Adjust synchronization by up to 5000 ms in either direction. Positive values show lines earlier.
 - Place UTF-8 `Artist - Title.lrc` or `Title.lrc` in the local folder shown in settings. Replace invalid Windows filename characters with underscores. An optional matching `.zh.lrc` supplies translations at the same timestamps. Use the reload button after editing files.
-- Source order is local LRC, LRCLIB (on by default), then optional NetEase public search and lyrics. Online providers receive the song metadata needed for lookup. Successful matches are cached for 30 days, up to 256 entries. Use the clear-cache button in the music and lyrics tab to remove cached results. Local LRC files and the current lyrics stay available. Switch both providers off for local-only use.
+- Local LRC files take priority. Online sources include LRCLIB (on by default) and the optional NetEase and QQ Music public APIs (both off by default). When QQ Music is the player, its API is queried first if enabled. Online providers receive the song metadata needed for lookup. Successful matches are cached for 30 days, up to 256 entries. Use the clear-cache button in the music and lyrics tab to remove cached results. Local LRC files and the current lyrics stay available. Switch all three providers off for local-only use.
 - With instrumental or missing timed lyrics, the title card accepts `{title}`, `{artist}` and `{album}`. By default it reappears after 32 seconds or 75 m of accumulated travel. The instrumental tab offers titles, pattern cards, or both. Cards use the lyric placement and collision settings. The default interval is 4.5 seconds and the default scale is 1.5×.
 
 ### 3D effects and Group Pose
@@ -159,7 +159,7 @@ dotnet run --project tools/VisualTests/VisualTests.csproj -c Release
 dotnet build -c Release -warnaserror "-p:DalamudLibPath=D:\build\Dalamud-15.0.4.2"
 ```
 
-默认引用路径为 ` %APPDATA%\XIVLauncherCN\addon\Hooks\15.0.4.2 `。命令行属性或同名环境变量 `DalamudLibPath` 可覆盖该路径，也支持 `DALAMUD_HOME`。发布包位于 `bin/Release/net10.0-windows/WorldLyrics/latest.zip`。手动安装包为 `dist/WorldLyrics-v0.2.13.zip`，兼容文件名 `dist/WorldLyrics-v0.1.0.zip` 与 `dist/WorldLyrics-v0.2.0.zip` 使用相同内容，将其中 `WorldLyrics/` 整个文件夹解压至自选位置，再在本地开发插件设置中选择其中的 DLL。
+默认引用路径为 ` %APPDATA%\XIVLauncherCN\addon\Hooks\15.0.4.2 `。命令行属性或同名环境变量 `DalamudLibPath` 可覆盖该路径，也支持 `DALAMUD_HOME`。发布包位于 `bin/Release/net10.0-windows/WorldLyrics/latest.zip`。手动安装包为 `dist/WorldLyrics-v0.3.0.zip`，兼容文件名 `dist/WorldLyrics-v0.1.0.zip` 与 `dist/WorldLyrics-v0.2.0.zip` 使用相同内容，将其中 `WorldLyrics/` 整个文件夹解压至自选位置，再在本地开发插件设置中选择其中的 DLL。
 
 The build uses the local CN libraries as references and embeds the MIT-licensed C#/WinRT projection runtime directly into `WorldLyrics.dll` (avoiding global `ComWrappers` registration conflicts across plugin reloads or other plugins). The Release ZIP includes the plugin, its manifest, and license notices. The Windows SDK, the game, Dalamud, music, lyrics and fonts are supplied separately by the host or selected providers.
 

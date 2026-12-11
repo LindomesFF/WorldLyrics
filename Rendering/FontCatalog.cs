@@ -33,7 +33,7 @@ internal sealed class FontCatalog : IDisposable
             ObjectDisposedException.ThrowIf(disposed, this);
             var next = new PrivateFontCollection();
             var families = new Dictionary<string, FontFamily>(StringComparer.OrdinalIgnoreCase);
-            int skipped = 0, loaded = 0;
+            int skipped = 0, loaded = 0, inspected = 0;
             try
             {
                 using var parent = new DirectoryChain(Path.GetDirectoryName(DirectoryPath)!);
@@ -43,6 +43,7 @@ internal sealed class FontCatalog : IDisposable
                 if (!IsPlain(directory, directory: true)) throw new IOException("目录不可读或为链接");
                 foreach (var path in Directory.EnumerateFiles(DirectoryPath, "*", SearchOption.TopDirectoryOnly))
                 {
+                    if (++inspected > 256) { skipped++; break; }
                     var ext = Path.GetExtension(path);
                     if (!ext.Equals(".ttf", StringComparison.OrdinalIgnoreCase) &&
                         !ext.Equals(".otf", StringComparison.OrdinalIgnoreCase)) continue;

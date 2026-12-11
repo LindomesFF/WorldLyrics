@@ -62,6 +62,46 @@ internal sealed class MediaMonitor : IDisposable
         return trimmed[..cut];
     }
 
+    internal static bool IsAppleMusicApp(string app) =>
+        app.Contains("AppleMusic", StringComparison.OrdinalIgnoreCase);
+
+    internal static Track? BuildTrack(string? rawApp, string? rawTitle, string? rawArtist, string? rawAlbum)
+    {
+        string title = Truncate(rawTitle, MaxMetadataLength);
+        if (title.Length == 0) return null;
+        string app = Truncate(rawApp, MaxAppIdLength);
+        string artist = Truncate(rawArtist, MaxMetadataLength * 2 + 8);
+        string album = Truncate(rawAlbum, MaxMetadataLength);
+        if (IsAppleMusicApp(app) && artist.Length > 0)
+        {
+            const string emDashSep = " \u2014 ";
+            if (album.Length == 0)
+            {
+                int sep = artist.IndexOf(emDashSep, StringComparison.Ordinal);
+                if (sep > 0)
+                {
+                    string left = artist[..sep].Trim();
+                    string right = artist[(sep + emDashSep.Length)..].Trim();
+                    if (left.Length > 0 && right.Length > 0)
+                    {
+                        artist = left;
+                        album = Truncate(right, MaxMetadataLength);
+                    }
+                }
+            }
+            else
+            {
+                string suffix = emDashSep + album;
+                if (artist.Length > suffix.Length && artist.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                {
+                    string left = artist[..^suffix.Length].Trim();
+                    if (left.Length > 0) artist = left;
+                }
+            }
+        }
+        return new Track(app, title, Truncate(artist, MaxMetadataLength), album);
+    }
+
     [SupportedOSPlatform("windows10.0.17763")]
     private async Task Observe(CancellationToken token)
     {
@@ -126,12 +166,7 @@ internal sealed class MediaMonitor : IDisposable
                     if (Interlocked.Exchange(ref dirty, 0) != 0 || Stopwatch.GetElapsedTime(lastMetadata).TotalSeconds >= 4)
                     {
                         var props = await ReadAsync(session.TryGetMediaPropertiesAsync(), token).ConfigureAwait(false);
-                        string title = Truncate(props?.Title, MaxMetadataLength);
-                        track = title.Length == 0 ? null :
-                            new Track(Truncate(session.SourceAppUserModelId, MaxAppIdLength),
-                                      title,
-                                      Truncate(props?.Artist, MaxMetadataLength),
-                                      Truncate(props?.AlbumTitle, MaxMetadataLength));
+                        track = BuildTrack(session.SourceAppUserModelId, props?.Title, props?.Artist, props?.AlbumTitle);
                         lastMetadata = Stopwatch.GetTimestamp();
                     }
                     var info = session.GetPlaybackInfo();

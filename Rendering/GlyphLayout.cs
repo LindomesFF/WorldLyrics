@@ -37,9 +37,8 @@ internal sealed record GlyphLayout(int Width, int Height, Vector2 Size, Rectangl
         float secondTop = main.Height + gap;
         float width = Math.Clamp(MathF.Ceiling(Math.Max(main.Width, second?.Width ?? 0)) + 2, 1, MaxWidth);
         float height = Math.Clamp(MathF.Ceiling(second == null ? main.Height : secondTop + second.Height) + 2, 1, MaxHeight);
-        float adornment = style.Decoration == DecorationKind.None ? 0 : style.DecorationPadding + style.DecorationWidth + 5;
         float shadow = style.Shadow ? Math.Max(Math.Abs(style.ShadowX), Math.Abs(style.ShadowY)) + 10 : 0;
-        int pad = (int)Math.Ceiling(Math.Max(20, Math.Max(adornment, shadow)));
+        int pad = (int)Math.Ceiling(Math.Max(20, shadow));
         var size = new Vector2(width + 2 * pad, height + 2 * pad);
         float density = Math.Min(1, MathF.Sqrt((TextureCache.CardBudget / WorldScene.Capacity) / (8f * size.X * size.Y)));
         int w = Math.Max(1, (int)(size.X * density)), h = Math.Max(1, (int)(size.Y * density));

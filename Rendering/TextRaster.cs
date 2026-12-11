@@ -23,7 +23,7 @@ internal sealed class Ink(Configuration c, int fontGeneration = 0) : IEquatable<
         Halo == config.Glow && Strength == config.GlowStrength && Raster == config.Raster;
 }
 
-internal sealed record Pixels(int Width, int Height, Vector2 GlyphSize, byte[] Rgba, float RowSplit = 0);
+internal sealed record Pixels(int Width, int Height, Vector2 GlyphSize, byte[] Rgba, float RowSplit = 0, Vector4 InkBounds = default);
 
 internal static class TextRaster
 {
@@ -46,8 +46,6 @@ internal static class TextRaster
         int w = layout.Width, h = layout.Height;
         var rgba = new byte[checked(w * h * 8)];
         float sx = w / layout.Size.X, sy = h / layout.Size.Y;
-        if (!pattern && style.Decoration != DecorationKind.None)
-            DrawDecoration(rgba, layout, style, token);
         bool gradient = style.Rainbow || style.Gradient;
         Composite(layout.Main, ink.Face, gradient, 1);
         if (layout.Translation is { } second)
@@ -55,7 +53,8 @@ internal static class TextRaster
                       gradient && !style.TranslationOwnColor, style.TranslationOpacity);
         float rowSplit = layout.Translation is { } translated
             ? (layout.Main.Bounds.Bottom + translated.Bounds.Top) / (2 * layout.Size.Y) : 0;
-        return new(w, 2 * h, layout.Size, rgba, rowSplit);
+        var inkBounds = MeasureInkBounds(layout);
+        return new(w, 2 * h, layout.Size, rgba, rowSplit, inkBounds);
 
         void Composite(GlyphLayer layer, Vector3 faceColor, bool gradient, float opacity)
         {
@@ -178,37 +177,39 @@ internal static class TextRaster
         rgba[i + 3] = Channel(total);
     }
 
-    private static void DrawDecoration(byte[] rgba, GlyphLayout layout, RasterStyle style, CancellationToken token)
+    private static Vector4 MeasureInkBounds(GlyphLayout layout)
     {
-        var rect = layout.Content;
-        rect.Inflate(style.DecorationPadding, style.DecorationPadding);
-        float thickness = style.DecorationWidth;
-        for (int y = 0; y < layout.Height; y++)
+        int w = layout.Width, h = layout.Height;
+        var main = layout.Main.Alpha;
+        var trans = layout.Translation?.Alpha;
+        int minX = w, minY = h, maxX = -1, maxY = -1;
+        for (int y = 0; y < h; y++)
         {
-            token.ThrowIfCancellationRequested();
-            for (int x = 0; x < layout.Width; x++)
+            int row = y * w;
+            for (int x = 0; x < w; x++)
             {
-                var p = new Vector2((x + 0.5f) * layout.Size.X / layout.Width, (y + 0.5f) * layout.Size.Y / layout.Height);
-                float distance = style.Decoration switch
-                {
-                    DecorationKind.Rules => Math.Min(Box(rect.X, rect.Y - thickness, rect.Width, thickness),
-                                                     Box(rect.X, rect.Bottom, rect.Width, thickness)),
-                    DecorationKind.Ruler => Box(rect.X - thickness, rect.Y, thickness, rect.Height),
-                    _ => Box(rect.X, rect.Y, rect.Width, rect.Height),
-                };
-                float softness = style.Decoration == DecorationKind.SoftBar ? thickness + 1 : 1;
-                float alpha = style.DecorationOpacity * Math.Clamp(0.5f - distance / softness, 0, 1);
-                if (alpha > 0) Over(rgba, (y * layout.Width + x) * 4, style.DecorationColor * alpha, alpha);
-
-                float Box(float left, float top, float width, float height)
-                {
-                    var half = new Vector2(width, height) / 2;
-                    float radius = Math.Min(style.DecorationRadius, Math.Min(half.X, half.Y));
-                    var q = Vector2.Abs(p - new Vector2(left, top) - half) - half + new Vector2(radius);
-                    return Vector2.Max(q, Vector2.Zero).Length() + Math.Min(Math.Max(q.X, q.Y), 0) - radius;
-                }
+                int i = row + x;
+                if (main[i] < 24 && (trans == null || trans[i] < 24)) continue;
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
             }
         }
+        if (maxX >= minX && maxY >= minY)
+        {
+            float left = (minX / (float)w) * 2f - 1f;
+            float right = ((maxX + 1) / (float)w) * 2f - 1f;
+            float top = 1f - (minY / (float)h) * 2f;
+            float bottom = 1f - ((maxY + 1) / (float)h) * 2f;
+            return new(left, bottom, right, top);
+        }
+        var c = layout.Content;
+        float fbLeft = (c.Left / layout.Size.X) * 2f - 1f;
+        float fbRight = (c.Right / layout.Size.X) * 2f - 1f;
+        float fbTop = 1f - (c.Top / layout.Size.Y) * 2f;
+        float fbBottom = 1f - (c.Bottom / layout.Size.Y) * 2f;
+        return new(fbLeft, fbBottom, fbRight, fbTop);
     }
 
     private static byte[] Dilate(byte[] src, byte[] temp, int w, int h, int radius)

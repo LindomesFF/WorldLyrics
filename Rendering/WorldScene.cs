@@ -1,40 +1,15 @@
 using System.Text.Json.Serialization;
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface.Utility;
-using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
-using FFXIVClientStructs.FFXIV.Client.Game.Control;
-using SceneCameras = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.CameraManager;
 
 namespace WorldLyrics.Rendering;
 
 internal readonly record struct CameraFrame(Vector3 Eye, Vector3 Forward, Matrix4x4 ViewProjection, Vector2 ScreenCenter, Vector2 HalfSize)
 {
-    public static unsafe bool TryRead(out CameraFrame frame)
-    {
-        frame = default;
-        try
-        {
-            var manager = SceneCameras.Instance();
-            var control = Control.Instance();
-            if (manager == null || manager->CameraIndex is < 0 or >= 14 || control == null) return false;
-            var camera = manager->CurrentCamera;
-            if (camera == null) return false;
-            Matrix4x4 vp = control->ViewProjectionMatrix;
-            Vector3 eye = camera->Position;
-            // Clip W of Dalamud's own view-projection matrix is forward depth in world units.
-            var forward = new Vector3(vp.M14, vp.M24, vp.M34);
-            if (!float.IsFinite(eye.LengthSquared()) || !float.IsFinite(forward.LengthSquared()) || forward.LengthSquared() <= 0.0001f) return false;
-            var device = Device.Instance();
-            if (device == null || device->Width == 0 || device->Height == 0) return false;
-            var half = new Vector2(device->Width, device->Height) * 0.5f;
-            frame = new(eye, Vector3.Normalize(forward), vp, ImGuiHelpers.MainViewport.Pos + half, half);
-            return true;
-        }
-        catch (Exception)
-        {
-            return false;
-        }
-    }
+#if WORLDLYRICS_DEPTH
+    internal Core.DepthOcclusion.DepthMapping? RenderDepth { get; init; }
+    internal string? DepthUnavailableReason { get; init; }
+#endif
+    public static bool TryRead(out CameraFrame frame) => LocalMemory.TryReadCamera(out frame);
     public Vector3 Clip(Vector3 p) => Homogeneous(Vector4.Transform(new Vector4(p, 1), ViewProjection));
     public Vector3 ClipDirection(Vector3 p) => Homogeneous(Vector4.Transform(new Vector4(p, 0), ViewProjection));
     private static Vector3 Homogeneous(Vector4 p) => new(p.X, p.Y, p.W);
@@ -79,6 +54,7 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
         public readonly string Caption = (Translation == null ? Text : Text + "\n" + Translation).Replace('\n', ' ');
         public PoseAdjustment Adjustment = new();
         public ShatterEffect? Burst;
+        public Feedback Feedback;
         public BurstRecipe? Recipe;
         public double BurstBorn, SweepOffset;
         public Ink? RestoreInk;
@@ -94,6 +70,8 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
         public Dalamud.Interface.Textures.TextureWraps.IDalamudTextureWrap? Texture;
         public PlanePose Pose;
         public float HalfWidth, HalfHeight, Age, Alpha, Flash, OpacityFactor;
+        public Vector2 GlyphSize;
+        public Vector4 InkBounds = new(-0.85f, -0.75f, 0.85f, 0.75f);
         public float RowSplit;
         public float Reveal = 1;
         public bool SkipReveal;
@@ -117,16 +95,18 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
     }
 
     private Ink ink = new(config);
+    internal CompanionBoard Board { get; } = new();
     private int fontGeneration;
     public void RefreshInk(bool fontsChanged = false)
     {
         if (fontsChanged) fontGeneration++;
         if (fontsChanged || !ink.Matches(config)) ink = new(config, fontGeneration);
+        cache?.WarmOrnament(config.Raster.Decoration);
     }
 
     internal const int Capacity = 16;
     private readonly List<Plane> planes = new(Capacity);
-    private readonly Stack<ShatterEffect> available = new(Enumerable.Range(0, Capacity).Select(_ => new ShatterEffect()));
+    private readonly Stack<ShatterEffect> available = new(Enumerable.Range(0, Capacity * 2).Select(_ => new ShatterEffect()));
     private readonly GameWindowMask mask = new();
     private Vector3? lastFeet;
     private Vector3 smoothedVelocity, instantVelocity, fromFeet, trailHeading;
@@ -157,6 +137,7 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
         {
             if (!freeze) foreach (var p in planes) p.OpenLyricOnImport = false;
             Frozen = freeze;
+            if (freeze) SetLifestyleContext(Lifestyle.None, default);
             lastFeet = null;
             smoothedVelocity = Vector3.Zero;
         }
@@ -202,6 +183,7 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
 
     public void Clear()
     {
+        SetLifestyleContext(Lifestyle.None, default);
         while (planes.Count > 0) Remove(planes.Count - 1);
         lastFeet = null;
         smoothedVelocity = trailHeading = Vector3.Zero;
@@ -214,6 +196,7 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
     private void Remove(int index)
     {
         var p = planes[index];
+        ClearFeedback(p);
         if (p.Burst is { } burst)
         {
             cache.Unpin(p.TextureKey);
@@ -537,6 +520,70 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
         return ceiling * (1 - 0.65f * far);
     }
 
+    public void Submit(CameraFrame camera, Vector3 player, WorldDrawList drawList, bool suppressBoard = false)
+    {
+        if (!Frozen)
+            while (planes.Count > Math.Clamp(config.MaxPlanes, 1, Capacity)) Remove(0);
+        drawList.AfterFrame(ReleaseFramePins);
+        AdvanceLifestylePulses();
+        for (int i = 0; i < planes.Count;)
+        {
+            var p = planes[i];
+            double exit = ExitTime(p);
+            double end = p.Recipe is { } recipe ? p.BurstBorn +
+                (recipe.Style.Dynamics.Interaction == InteractionMode.Meteor ? MeteorEffect.LifetimeFor(recipe.Seed) : ShatterEffect.Lifetime) : exit + config.FadeOut;
+            if (!Frozen && Time >= end) { Remove(i); continue; }
+            Prepare(p, ink, player, exit, camera.Eye);
+            if (p.Texture != null)
+            {
+                float depth = Vector3.DistanceSquared(camera.Eye, p.Pose.Center);
+                p.OpacityFactor = OpacityFactor(config.Opacity, p.Adjustment.Opacity, config.DistanceFade, depth);
+                p.Alpha *= p.OpacityFactor;
+                drawList.Add("lyrics", camera.Clip(p.Pose.Center).Z, camera, (list, cam) => DrawSinglePlane(list, cam, p),
+                    config.OccludeByGameWindows, config.DepthOcclusion);
+            }
+            ++i;
+        }
+        if (!suppressBoard && PrepareBoard() is var companion && companion != default)
+        {
+            var center = Board.Center;
+            if ((Frozen || Board.Mode == BoardMode.Stay) && Vector3.DistanceSquared(center, camera.Eye) < 9)
+                center = WithLensClearance(center, camera);
+            bool boardDepth = config.Board.DepthOcclusion && (Frozen || Board.Mode is BoardMode.Stay or BoardMode.Showcase);
+            drawList.Add("board", camera.Clip(center).Z, camera, (list, cam) => DrawBoard(list, cam, companion),
+                config.OccludeByGameWindows, boardDepth);
+        }
+    }
+
+    private void ReleaseFramePins()
+    {
+        foreach (var p in planes)
+        {
+            if (p.FramePin) cache.Unpin(p.TextureKey);
+            p.FramePin = false;
+            if (p.Burst == null) p.TextureKey = default;
+            p.Texture = null;
+        }
+    }
+
+    private void DrawSinglePlane(ImDrawListPtr list, in CameraFrame camera, Plane p)
+    {
+        var prismNear = Vector3.Clamp(config.Glow * 0.72f + config.Color * 0.28f, Vector3.Zero, Vector3.One);
+        var prismFar = Vector3.Clamp(config.Glow * 0.36f + new Vector3(0.06f, 0.08f, 0.14f), Vector3.Zero, Vector3.One);
+        if (p.Alpha > 0.002f)
+        {
+            DrawBody(list, camera, p, prismNear, prismFar);
+            if (p.Burst == null && (!p.Ambient || config.AmbientStars)) Stars(list, camera, p);
+        }
+        if (p.Burst is { } burst)
+        {
+            var brush = ParticleBrush.Resolve(p.Recipe!.Style.Dynamics, burst.Ink, particles);
+            if (burst.IsMeteor) burst.DrawMeteor(list, camera, p.Age, p.OpacityFactor, brush);
+            else if (burst.IsCrystal) burst.DrawCrystal(list, camera, p.Age, p.OpacityFactor, brush);
+            else burst.DrawDust(list, camera, p.Age, p.OpacityFactor, brush);
+        }
+    }
+
     public void Draw(CameraFrame camera, Vector3 player)
     {
         if (!Frozen)
@@ -546,6 +593,7 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
         int count = 0;
         try
         {
+            AdvanceLifestylePulses();
             for (int i = 0; i < planes.Count;)
             {
                 var p = planes[i];
@@ -571,17 +619,18 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
                 }
                 ++i;
             }
-            if (count == 0) return;
+            var companion = PrepareBoard();
+            if (count == 0 && companion == default) return;
             var list = ImGui.GetBackgroundDrawList();
             var sorted = order[..count];
             if (!config.OccludeByGameWindows || !mask.TryRead())
-                DrawPrepared(list, camera, sorted);
+                DrawPrepared(list, camera, sorted, companion);
             else
                 for (int i = 0; i < mask.Visible.Count; ++i)
                 {
                     var rect = mask.Visible[i];
                     list.PushClipRect(rect.Min, rect.Max, true);
-                    try { DrawPrepared(list, camera, sorted); }
+                    try { DrawPrepared(list, camera, sorted, companion); }
                     finally { list.PopClipRect(); }
                 }
         }
@@ -609,20 +658,26 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
             }
             p.TextureKey = TextureCache.Key.For(p, p.RestoreInk, particles);
             var pinned = cache.Get(ref p.TextureKey, out _, out p.RowSplit);
-            if (pinned == null) return;
+            if (pinned == null || !available.TryPop(out var restored)) return;
             cache.Pin(p.TextureKey);
-            StartBurst(p, available.Pop(), pinned, p.RestoreInk);
+            StartBurst(p, restored, pinned, p.RestoreInk);
         }
         Vector2 glyphSize = default;
+        Vector4 inkBounds = default;
         if (p.Burst == null) p.TextureKey = TextureCache.Key.For(p, ink, particles);
-        p.Texture = p.Burst?.Texture ?? cache.Get(ref p.TextureKey, out glyphSize, out p.RowSplit);
+        p.Texture = p.Burst?.Texture ?? cache.Get(ref p.TextureKey, out glyphSize, out p.RowSplit, out inkBounds);
         if (p.Texture == null) return;
         if (p.Burst == null)
         {
+            p.GlyphSize = glyphSize;
+            if (inkBounds != default) p.InkBounds = inkBounds;
             cache.Pin(p.TextureKey);
             p.FramePin = true;
-            if (!Animate(p, glyphSize, player, exit, eye)) return;
-            StartBurst(p, available.Pop(), p.Texture, ink);
+            if (!Animate(p, glyphSize, player, exit, eye))
+                return;
+            ClearFeedback(p);
+            if (!available.TryPop(out var collision)) { p.Recipe = null; return; }
+            StartBurst(p, collision, p.Texture, ink);
             p.FramePin = false; // Transfer this texture pin to the effect until Remove.
             p.Exit = Time;
         }
@@ -658,6 +713,7 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
         if (!float.IsFinite(scale) || scale <= 0) scale = 0.0001f;
         p.HalfWidth = glyphSize.X * scale * 0.5f;
         p.HalfHeight = glyphSize.Y * scale * 0.5f;
+        if (p.GlyphSize == default) p.GlyphSize = glyphSize;
         var d = config.Dynamics;
         var mode = d.Interaction;
         bool hit = false;
@@ -692,14 +748,18 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
         return true;
     }
 
-    private void DrawPrepared(ImDrawListPtr list, in CameraFrame camera, ReadOnlySpan<int> order)
+    private void DrawPrepared(ImDrawListPtr list, in CameraFrame camera, ReadOnlySpan<int> order, in BoardFrame companion)
     {
         var prismNear = Vector3.Clamp(config.Glow * 0.72f + config.Color * 0.28f, Vector3.Zero, Vector3.One);
         var prismFar = Vector3.Clamp(config.Glow * 0.36f + new Vector3(0.06f, 0.08f, 0.14f), Vector3.Zero, Vector3.One);
         foreach (int index in order)
         {
             var p = planes[index];
-            if (p.Alpha > 0.002f) DrawBody(list, camera, p, prismNear, prismFar);
+            if (p.Alpha > 0.002f)
+            {
+                DrawBody(list, camera, p, prismNear, prismFar);
+                if (p.Burst == null && (!p.Ambient || config.AmbientStars)) Stars(list, camera, p);
+            }
             if (p.Burst is { } burst)
             {
                 var brush = ParticleBrush.Resolve(p.Recipe!.Style.Dynamics, burst.Ink, particles);
@@ -708,6 +768,7 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
                 else burst.DrawDust(list, camera, p.Age, p.OpacityFactor, brush);
             }
         }
+        if (companion != default) DrawBoard(list, camera, companion);
     }
 
     private void DrawBody(ImDrawListPtr list, in CameraFrame camera, Plane p, Vector3 prismNear, Vector3 prismFar)
@@ -721,6 +782,7 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
         var handle = p.Texture!.Handle;
         var wipe = p.Burst is { IsMeteor: true } meteor ? meteor.Meteor.Wipe(p.Age) : default;
         var face = pose.Center;
+        var lighting = p.Feedback.Lighting(Time);
         if (config.Extrusion && config.Thickness > 0)
         {
             int layers = Math.Clamp(config.ExtrusionLayers, 2, 8);
@@ -733,13 +795,14 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
                 var color = Vector3.Lerp(prismNear, prismFar, fraction);
                 float alpha = p.Alpha * (0.48f * (1.05f - 0.55f * fraction));
                 PerspectivePlane.DrawPlane(list, camera, handle, pose.Center + pose.Normal * offset, right, up,
-                                          Vector2.Zero, TextRaster.FaceUvMax, ImGui.ColorConvertFloat4ToU32(new Vector4(color, alpha)), p.Wave, pose.Normal, flip: flip, reveal: p.Reveal, direction: config.Dynamics.SweepDirection, wipe: wipe);
+                                          Vector2.Zero, TextRaster.FaceUvMax, ImGui.ColorConvertFloat4ToU32(new Vector4(color, alpha)), p.Wave, pose.Normal, flip: flip, reveal: p.Reveal, direction: config.Dynamics.SweepDirection, wipe: wipe,
+                                          lighting: lighting.Cue == LifestyleCue.Poor ? lighting : default);
             }
             face += pose.Normal * (0.5f * thickness * viewSign);
         }
         int firstFaceVertex = list.VtxBuffer.Size;
         PerspectivePlane.DrawPlane(list, camera, handle, face, right, up, Vector2.Zero, TextRaster.FaceUvMax,
-                                   ImGui.ColorConvertFloat4ToU32(new Vector4(1, 1, 1, p.Alpha)), p.Wave, pose.Normal, flip: flip, reveal: p.Reveal, direction: config.Dynamics.SweepDirection, wipe: wipe);
+                                   ImGui.ColorConvertFloat4ToU32(new Vector4(1, 1, 1, p.Alpha)), p.Wave, pose.Normal, flip: flip, reveal: p.Reveal, direction: config.Dynamics.SweepDirection, wipe: wipe, lighting: lighting);
         int endFaceVertex = list.VtxBuffer.Size;
         if (wipe.Active)
             PerspectivePlane.DrawPlane(list, camera, handle, face, right, up, new(0, 0.5f), Vector2.One,
@@ -747,7 +810,7 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
                 p.Wave, pose.Normal, flip: flip, wipe: wipe with { Light = true });
         if (p.Wave.HasImpact)
             PerspectivePlane.DrawPlane(list, camera, handle, face, right, up, new(0, 0.5f), Vector2.One,
-                ImGui.ColorConvertFloat4ToU32(new Vector4(Vector3.Lerp(config.Glow, Vector3.One, 0.6f), p.Alpha)),
+                ImGui.ColorConvertFloat4ToU32(new Vector4(config.Glow, p.Alpha)),
                 p.Wave, pose.Normal, ring: true, flip: flip, reveal: p.Reveal, direction: config.Dynamics.SweepDirection);
         if (p.Reveal is > 0 and < 1)
             PerspectivePlane.DrawRevealLight(list, handle, firstFaceVertex, endFaceVertex, p.Reveal,
@@ -766,21 +829,41 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
             PerspectivePlane.DrawSweep(list, handle, firstFaceVertex, endFaceVertex, progress,
                                        ImGui.ColorConvertFloat4ToU32(tint), style);
         }
-        if (p.Burst == null && config.Particles && (!p.Ambient || config.AmbientStars))
-            Stars(list, camera, p.Seed, pose, pose.Right * p.HalfWidth, up, p.Age, p.Alpha * p.Reveal);
+        if (p.Burst == null && p.Pattern == null)
+        {
+            var raster = config.Raster;
+            if (RasterStyle.IsActiveDecoration(raster.Decoration) && raster.Decoration != DecorationKind.None)
+            {
+                bool allowLifestyle = config.LifestyleEffects && !Frozen &&
+                    (p.Feedback.Source == Lifestyle.Craft && config.CraftEffects ||
+                     p.Feedback.Source == Lifestyle.Fish && config.FishingEffects ||
+                     p.Feedback.Source == Lifestyle.Gather && config.GatheringEffects);
+                var ornamentState = SideOrnament.EvaluateState(p.Feedback, Time, raster, allowLifestyle);
+                if ((ornamentState.BodyAlpha > 0.002f || ornamentState.CoreAlpha > 0.002f) &&
+                    cache.GetOrnament(raster.Decoration) is { } ornamentTexture)
+                {
+                    var unitRight = flip ? -pose.Right : pose.Right;
+                    SideOrnament.Draw(list, camera, ornamentTexture.Handle, p, face, unitRight, pose.Up,
+                                      flip, raster, ornamentState, config.Dynamics.SweepDirection);
+                }
+            }
+        }
     }
 
-
-    private void Stars(ImDrawListPtr list, in CameraFrame camera,
-                       float baseSeed, PlanePose pose, Vector3 right, Vector3 up, float age, float alpha)
+    private void Stars(ImDrawListPtr list, in CameraFrame camera, Plane p)
     {
+        if (!config.Particles || config.ParticleCount <= 0) return;
+        var pose = p.Pose;
+        var right = pose.Right * p.HalfWidth;
+        var up = pose.Up * p.HalfHeight;
+        float alpha = p.Alpha * p.Reveal;
         var style = config.Dynamics;
         var brush = ParticleBrush.Resolve(style, ink, particles);
-        float t = age * style.ParticleSpeed;
-        int count = Math.Clamp(config.ParticleCount, 0, VisualStyle.MaxParticles);
+        float t = p.Age * style.ParticleSpeed;
+        int count = Math.Min(config.ParticleCount, VisualStyle.MaxParticles);
         for (int i = 0; i < count; i++)
         {
-            float seed = baseSeed + i * 2.39996f;
+            float seed = p.Seed + i * 2.39996f;
             var point = Motion.ParticlePosition(style.Drift, pose, right, up, t, seed, out float cycle);
             var clip = camera.Clip(point);
             if (clip.Z <= PerspectivePlane.Near) continue;
@@ -789,7 +872,9 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
             if (vis <= 0.005f || !PerspectivePlane.SafeScreen(camera, screen)) continue;
             float shimmer = 0.82f + 0.18f * MathF.Sin(t * 2 + seed);
             float a = alpha * vis * MathF.Sqrt(Math.Max(0, MathF.Sin(MathF.PI * cycle))) * shimmer;
+            int start = list.VtxBuffer.Size;
             brush.Draw(list, screen, ParticleBrush.BaseRadius(clip.Z, camera.HalfSize.Y), a);
+            DepthCapture.RecordUniform(list, start, clip.Z);
         }
     }
 }

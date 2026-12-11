@@ -20,6 +20,7 @@ internal readonly struct MeteorEffect
     internal const float SweepEnd = 0.52f;
     private const float Launch = 0.29f, Stagger = 0.085f, FlightTime = 0.64f;
     internal int StarCount { get; }
+    private static readonly float[] Lanes = [0f, -1f, 1f, -0.5f, 0.5f, -0.25f];
     // The low bit selects the flight direction; the next two select the count for this impact and its replay.
     private static int CountFor(int seed) => 3 + ((seed >> 1) & 3);
     internal static float LifetimeFor(int seed) => LaunchTime(CountFor(seed) - 1) + FlightTime;
@@ -57,8 +58,7 @@ internal readonly struct MeteorEffect
     internal Vector3 Position(float age, int star)
     {
         float t = Math.Max(0, age - LaunchTime(star));
-        ReadOnlySpan<float> lanes = [0f, -1f, 1f, -0.5f, 0.5f, -0.25f];
-        float lane = lanes[star];
+        float lane = Lanes[star];
         var spread = (lane < 0 ? leftOffset : rightOffset) * Math.Abs(lane) + tangent * (lane * 0.60f * t);
         return contact + spread + direction * (3.3f * t) - up * (0.65f * t + 3.2f * t * t);
     }
@@ -104,7 +104,9 @@ internal readonly struct MeteorEffect
         float r = scale * ParticleBrush.BaseRadius(clip.Z, camera.HalfSize.Y);
         var extent = new Vector2(3.2f * r * brush.Scale + 2);
         if (!PerspectivePlane.SafeScreen(camera, at - extent) || !PerspectivePlane.SafeScreen(camera, at + extent)) return;
+        int start = list.VtxBuffer.Size;
         brush.Draw(list, at, r, alpha);
+        DepthCapture.RecordUniform(list, start, clip.Z);
     }
 
     private static void TrailSegment(ImDrawListPtr list, in CameraFrame camera, Vector3 a, Vector3 b, float fraction,
@@ -122,8 +124,10 @@ internal readonly struct MeteorEffect
         var pad = new Vector2(2 * width + 2);
         if (!PerspectivePlane.SafeScreen(camera, Vector2.Min(from, to) - pad) ||
             !PerspectivePlane.SafeScreen(camera, Vector2.Max(from, to) + pad)) return;
+        int start = list.VtxBuffer.Size;
         list.AddLine(from, to, Tint(glow, 0.22f * weight), Math.Max(1, 3.2f * width));
         list.AddLine(from, to, Tint(core, 0.9f * weight), Math.Max(0.8f, width));
+        DepthCapture.RecordSegment(list, start, from, a.Z, to, b.Z);
     }
 
     private static uint Tint(Vector3 rgb, float alpha) => ImGui.ColorConvertFloat4ToU32(new Vector4(rgb, alpha));

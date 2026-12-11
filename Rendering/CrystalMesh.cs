@@ -137,12 +137,20 @@ internal sealed class CrystalMesh
                 uint tint = PerspectivePlane.ScaleAlpha(0xFFFFFFFF, opacity * fade * PerspectivePlane.LensFade(depth / count));
                 if (tint == 0) continue;
                 if (count == 4)
+                {
+                    int start = list.VtxBuffer.Size;
                     list.AddImageQuad(texture, screen[0], screen[1], screen[2], screen[3],
                         clipped[0].Uv, clipped[1].Uv, clipped[2].Uv, clipped[3].Uv, tint);
+                    DepthCapture.RecordQuad(list, start, clipped[0].Clip.Z, clipped[1].Clip.Z, clipped[2].Clip.Z, clipped[3].Clip.Z);
+                }
                 else
                     for (int j = 2; j < count; j++)
+                    {
+                        int start = list.VtxBuffer.Size;
                         list.AddImageQuad(texture, screen[0], screen[j-1], screen[j], screen[j],
                             clipped[0].Uv, clipped[j-1].Uv, clipped[j].Uv, clipped[j].Uv, tint);
+                        DepthCapture.RecordQuad(list, start, clipped[0].Clip.Z, clipped[j-1].Clip.Z, clipped[j].Clip.Z, clipped[j].Clip.Z);
+                    }
             }
         }
 
@@ -158,7 +166,11 @@ internal sealed class CrystalMesh
             // Include the brush halo and anti-alias fringe in the screen guard.
             var extent = new Vector2(3.2f * radius * brush.Scale + 2);
             if (PerspectivePlane.SafeScreen(camera, point - extent) && PerspectivePlane.SafeScreen(camera, point + extent))
+            {
+                int start = list.VtxBuffer.Size;
                 brush.Draw(list, point, radius, alpha);
+                DepthCapture.RecordUniform(list, start, clip.Z);
+            }
         }
     }
 }

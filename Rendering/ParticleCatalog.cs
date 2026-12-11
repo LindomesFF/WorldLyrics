@@ -26,15 +26,17 @@ internal sealed class ParticleCatalog(string pluginDirectory, Func<int, int, byt
     public void Refresh()
     {
         Dispose();
-        int skipped = 0;
+        int skipped = 0, inspected = 0;
         try
         {
             using var parent = new LocalFiles.DirectoryChain(parentDirectory);
             Directory.CreateDirectory(DirectoryPath);
             using var dir = LocalFiles.OpenEntry(DirectoryPath, true);
             if (!LocalFiles.IsPlain(dir, true)) throw new IOException();
-            foreach (string path in Directory.EnumerateFiles(DirectoryPath, "*.png", SearchOption.TopDirectoryOnly))
+            foreach (string path in Directory.EnumerateFiles(DirectoryPath, "*", SearchOption.TopDirectoryOnly))
             {
+                if (++inspected > 256) { skipped++; break; }
+                if (!path.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) continue;
                 string name = Path.GetFileName(path);
                 if (entries.Count == Limit || !DynamicStyle.PlainPngName(name)) { skipped++; continue; }
                 try

@@ -1,5 +1,5 @@
 using Dalamud.Interface.Utility;
-using System.Runtime.InteropServices;
+using static WorldLyrics.LocalMemory;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 
@@ -52,20 +52,6 @@ internal sealed class GameWindowMask
             visible.Clear();
             return false;
         }
-    }
-
-    // A failed self-process copy is recoverable even if a node was freed during teardown.
-    // Every game pointer is copied before inspecting it. No native method is called on a live node.
-    [DllImport("kernel32.dll", ExactSpelling = true)]
-    private static extern unsafe int ReadProcessMemory(nint process, void* address, void* buffer, nuint size, out nuint read);
-
-    private static unsafe bool ReadLocal<T>(void* address, out T value) where T : unmanaged
-    {
-        T copy = default;
-        bool ok = address != null && ReadProcessMemory(-1, address, &copy, (nuint)sizeof(T), out var read) != 0 &&
-                  read == (nuint)sizeof(T);
-        value = copy;
-        return ok;
     }
 
     internal static unsafe bool TryWindow(AtkUnitBase* address, ScreenRect screen, out ScreenRect rect)

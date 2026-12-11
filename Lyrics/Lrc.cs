@@ -23,6 +23,9 @@ internal static partial class Lrc
 {
     private const int MaxRows = 16384;
     private const int MaxTimestamps = 32768;
+    internal const int MaxLineChars = 2048;
+    internal const int MaxGroupChars = 65_536;
+    internal const int MaxExpandedChars = 262_144;
 
     [GeneratedRegex(@"\[([0-9]{1,3}):([0-5][0-9])(?:[.:]([0-9]{1,3}))?\]")]
     private static partial Regex Timestamp();
@@ -30,7 +33,7 @@ internal static partial class Lrc
     private static partial Regex Offset();
     [GeneratedRegex(@"<[0-9]{1,3}:[0-5][0-9](?:[.:][0-9]{1,3})?>")]
     private static partial Regex WordTime();
-    [GeneratedRegex(@"^(?:纯音乐(?:，?请(?:您)?欣赏)?|純音樂(?:，?請(?:您)?欣賞)?|instrumental(?: version)?|无歌词|無歌詞|暂无歌词|no lyrics)[。.!！]?$", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^(?:(?:此歌曲为(?:没有填词的)?)?纯音乐(?:，?请(?:您)?欣赏)?|(?:此歌曲為(?:沒有填詞的)?)?純音樂(?:，?請(?:您)?欣賞)?|instrumental(?: version)?|无歌词|無歌詞|暂无歌词|no lyrics)[。.!！]?$", RegexOptions.IgnoreCase)]
     private static partial Regex Instrumental();
     [GeneratedRegex(@"^[\p{L}\p{N} /·._-]{1,16}\s*[:：]\s*\S.*$")]
     private static partial Regex GenericCreditLine();
@@ -48,22 +51,21 @@ internal static partial class Lrc
 
         var translations = Read(translated ?? "", out _, token);
         var lines = entries.Select(p => new Line(p.Key, p.Value,
-            translations.TryGetValue(p.Key, out var text) && text != p.Value ? text : "")).ToArray();
+            translations.TryGetValue(p.Key, out var text) && text != p.Value && text != "//" ? text : "")).ToArray();
         return new(source, lines);
     }
 
     private static SortedDictionary<int, string> Read(string raw, out bool marker, CancellationToken token)
     {
-        var grouped = new SortedDictionary<int, List<string>>();
+        var grouped = new SortedDictionary<int, (List<string> Lines, int Chars)>();
         marker = false;
         int.TryParse(Offset().Match(raw).Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int offset);
-        int pos = 0, rows = 0, totalStamps = 0;
-        while (pos <= raw.Length && rows < MaxRows && totalStamps < MaxTimestamps)
+        using var reader = new StringReader(raw);
+        int rows = 0, totalStamps = 0, expandedChars = 0;
+        while (rows < MaxRows && totalStamps < MaxTimestamps)
         {
             token.ThrowIfCancellationRequested();
-            int nl = raw.IndexOf('\n', pos);
-            string row = nl < 0 ? raw[pos..] : raw[pos..nl];
-            pos = nl < 0 ? raw.Length + 1 : nl + 1;
+            if (reader.ReadLine() is not { } row) break;
             rows++;
 
             var stamps = Timestamp().Matches(row);
@@ -72,6 +74,12 @@ internal static partial class Lrc
             {
                 marker = true;
                 continue;
+            }
+            if (text.Length > MaxLineChars)
+            {
+                int cut = MaxLineChars;
+                if (cut > 0 && char.IsHighSurrogate(text[cut - 1])) cut--;
+                text = text[..cut];
             }
             foreach (Match stamp in stamps)
             {
@@ -86,14 +94,25 @@ internal static partial class Lrc
                     !int.TryParse(stamp.Groups[3].Value.PadRight(3, '0'), NumberStyles.None, CultureInfo.InvariantCulture, out fraction))
                     continue;
                 int ms = Math.Max(0, (minute * 60 + second) * 1000 + fraction - offset);
-                if (grouped.TryGetValue(ms, out var list))
+                if (grouped.TryGetValue(ms, out var group))
                 {
-                    if (text.Length != 0 && !(list.Count == 1 && list[0] == text))
-                        list.Add(text);
+                    if (text.Length != 0 && !(group.Lines.Count == 1 && group.Lines[0] == text))
+                    {
+                        int delta = (group.Chars > 0 ? 1 : 0) + text.Length;
+                        if (group.Chars + delta > MaxGroupChars || expandedChars + delta > MaxExpandedChars) continue;
+                        group.Lines.Add(text);
+                        grouped[ms] = (group.Lines, group.Chars + delta);
+                        expandedChars += delta;
+                    }
                 }
-                else
+                else if (text.Length == 0)
                 {
-                    grouped[ms] = text.Length == 0 ? [] : [text];
+                    grouped[ms] = ([], 0);
+                }
+                else if (text.Length <= MaxGroupChars && expandedChars + text.Length <= MaxExpandedChars)
+                {
+                    grouped[ms] = ([text], text.Length);
+                    expandedChars += text.Length;
                 }
             }
         }
@@ -101,7 +120,7 @@ internal static partial class Lrc
         foreach (var pair in grouped)
         {
             token.ThrowIfCancellationRequested();
-            var list = pair.Value;
+            var list = pair.Value.Lines;
             result[pair.Key] = list.Count switch
             {
                 0 => "",

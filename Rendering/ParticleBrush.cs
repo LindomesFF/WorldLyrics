@@ -8,9 +8,11 @@ internal readonly record struct ParticleBrush(ParticleShape Shape, Vector3 Color
 {
     internal static ParticleBrush Resolve(DynamicStyle style, Ink ink, ParticleCatalog? catalog)
     {
-        var texture = style.Shape == ParticleShape.CustomPng ? catalog?.Get(style.ParticleTexture) : null;
-        var shape = (uint)style.Shape > (uint)ParticleShape.Clover || (style.Shape == ParticleShape.CustomPng && texture == null)
-            ? ParticleShape.SoftDot : style.Shape;
+        var shape = style.Shape;
+        var name = style.ParticleTexture;
+        var texture = shape == ParticleShape.CustomPng && !string.IsNullOrEmpty(name) ? catalog?.Get(name) : null;
+        if ((uint)shape > (uint)ParticleShape.Clover || (shape == ParticleShape.CustomPng && texture == null))
+            shape = ParticleShape.SoftDot;
         return new(shape, style.FollowGlow ? ink.Face : style.ParticleColor,
                    style.FollowGlow ? ink.Halo : style.ParticleColor, style.ParticleSize, texture);
     }
@@ -19,25 +21,28 @@ internal readonly record struct ParticleBrush(ParticleShape Shape, Vector3 Color
     internal static float BaseRadius(float depth, float halfHeight) =>
         Math.Clamp(42f / depth, 1.65f, 6.5f) * Math.Clamp(halfHeight / 540f, 0.75f, 2);
 
-    internal void Draw(ImDrawListPtr list, Vector2 screen, float radius, float alpha)
+    internal void Draw(ImDrawListPtr list, Vector2 screen, float radius, float alpha) =>
+        DrawShape(list, screen, radius, alpha, Shape, Texture);
+
+    private void DrawShape(ImDrawListPtr list, Vector2 screen, float radius, float alpha, ParticleShape shape, IDalamudTextureWrap? texture)
     {
         if (alpha < 1f / 255) return;
         float r = radius * Scale;
         uint tint = ImGui.ColorConvertFloat4ToU32(new Vector4(Color, alpha));
-        if (Texture is { } texture)
+        if (texture != null)
         {
             var size = new Vector2(texture.Width, texture.Height);
             var half = size * (2*r / Math.Max(texture.Width, texture.Height));
             list.AddImage(texture.Handle, screen-half, screen+half, Vector2.Zero, Vector2.One, tint);
             return;
         }
-        if (Shape != ParticleShape.SoftDot)
+        if (shape != ParticleShape.SoftDot)
         {
             list.AddCircleFilled(screen, r * 3.1f, ImGui.ColorConvertFloat4ToU32(new Vector4(Halo, alpha * 0.09f)), 12);
             list.AddCircleFilled(screen, r * 2.1f, ImGui.ColorConvertFloat4ToU32(new Vector4(Halo, alpha * 0.16f)), 12);
         }
         Vector2 At(float x, float y) => screen + new Vector2(x, y) * r;
-        switch (Shape)
+        switch (shape)
         {
             case ParticleShape.Diamond:
                 list.AddQuad(At(0,-2.35f), At(1.4f,0), At(0,2.35f), At(-1.4f,0), tint, Math.Max(0.65f, 0.20f*r));

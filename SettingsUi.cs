@@ -1,13 +1,16 @@
 using Dalamud.Bindings.ImGui;
+using WorldLyrics.Core.DepthOcclusion;
+using WorldLyrics.Gallery;
 using WorldLyrics.Lyrics;
 using WorldLyrics.Media;
 using WorldLyrics.Rendering;
 
 namespace WorldLyrics;
 
-internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldScene scene, FontCatalog fonts, ParticleCatalog particles) : IDisposable
+internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldScene scene, FontCatalog fonts, ParticleCatalog particles, GallerySettingsUi? galleryUi = null) : IDisposable
 {
     public bool Open;
+    public bool FocusGalleryTab;
     public enum SceneAction { None, Import, Export, Rearrange, GenerateSelected, LegacyExport, LegacyImport }
     public SceneAction RequestedSceneAction;
     public string PoseStatus = "";
@@ -24,6 +27,8 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
     private string presetName = "";
     private string? requestedPortrait;
     private Task<string>? cacheClear;
+    internal bool EditingLrcDirectory { get; private set; }
+    internal bool HasPendingSceneWork => requestedPortrait != null || RequestedSceneAction != SceneAction.None;
 
     public string? TakePortrait()
     {
@@ -71,25 +76,33 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
             _ => "字幕留在生成时的原地，走开后会甩在身后，回头穿过去可触发碰撞。",
         };
 
-    public bool Draw(Playback playback, string source, Sheet? sheet, bool frozen, Action preview, Action reload, Action toggleFreeze)
+    public bool Draw(Playback playback, string source, Sheet? sheet, bool frozen, Action preview, Action reload, Action toggleFreeze,
+        Func<string, string>? depthStatusFor = null, bool holoBoardYielding = false)
     {
-        if (!Open) return false;
+        if (!Open)
+        {
+            EditingLrcDirectory = false;
+            return false;
+        }
+        EditingLrcDirectory = false;
         if (!ReferenceEquals(sheet, pickerSheet))
         {
             pickerSheet = sheet;
             picked.Clear();
         }
-        ImGui.SetNextWindowSize(new Vector2(600, 530), ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowSize(new Vector2(640, 560), ImGuiCond.FirstUseEver);
         bool changed = false;
-        if (ImGui.Begin("WorldLyrics · 世界歌词###WorldLyricsSettings", ref Open))
+        if (ImGui.Begin("WorldLyrics · 世界歌词与图片###WorldLyricsSettings", ref Open))
         {
-            changed |= ImGui.Checkbox("启用 WorldLyrics", ref c.Enabled);
+            changed |= ImGui.Checkbox("启用世界空间飘字", ref c.Enabled);
+            ImGui.SameLine();
+            changed |= ImGui.Checkbox("启用世界图片", ref c.Gallery.Enabled);
             ImGui.SameLine();
             if (ImGui.Button("预览测试歌词")) preview();
             ImGui.SameLine();
             if (ImGui.Button("重新读取当前歌词")) reload();
             ImGui.SameLine();
-            if (ImGui.Button(frozen ? "已冻结 · 点击解冻" : "冻结字幕")) toggleFreeze();
+            if (ImGui.Button(frozen ? "已冻结 · 点击解冻" : "冻结")) toggleFreeze();
             if (playback.Track is { } t)
             {
                 ImGui.TextWrapped($"外部 SMTC · {t.Title} — {t.Artist}");
@@ -155,6 +168,17 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
                     ImGui.Separator();
                     ImGui.TextUnformatted("显示与避让");
                     changed |= ImGui.Checkbox("自动避让游戏菜单窗口", ref c.OccludeByGameWindows);
+                    if (DepthOcclusionRenderer.Included)
+                    {
+                        changed |= ImGui.Checkbox("[实验性] 歌词 3D 深度遮挡", ref c.DepthOcclusion);
+                        string rawDepth = depthStatusFor?.Invoke("lyrics") ?? "已关闭";
+                        string status = !c.DepthOcclusion ? "已关闭" : (rawDepth == "已关闭" ? "等待可见的 3D 世界内容" : rawDepth);
+                        SmallHint($"3D 深度状态：{status}");
+                    }
+                    else if (depthStatusFor != null)
+                    {
+                        SmallHint(depthStatusFor("lyrics"));
+                    }
                     changed |= ImGui.Checkbox("副本内隐藏", ref c.HideInDuty);
                     ImGui.SameLine();
                     changed |= ImGui.Checkbox("过场动画 / NPC 对话时隐藏", ref c.HideInCutscene);
@@ -254,9 +278,11 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
                 {
                     Section("歌词来源");
                     changed |= ImGui.InputText("本地 LRC 目录", ref c.LrcDirectory, 512);
+                    EditingLrcDirectory = ImGui.IsItemActive();
                     if (string.IsNullOrWhiteSpace(c.LrcDirectory)) ImGui.TextWrapped($"默认目录  {library.DefaultDirectory}");
                     changed |= ImGui.Checkbox("查询 LRCLIB", ref c.UseLrclib);
                     changed |= ImGui.Checkbox("允许网易云公开接口（听中文歌或需要翻译建议勾选）", ref c.UseNetEase);
+                    changed |= ImGui.Checkbox("允许 QQ 音乐公开接口（用 QQ 音乐客户端或听腾讯曲库建议勾选）", ref c.UseQqMusic);
                     ImGui.TextWrapped("播放器提示：推荐使用网易云网页版（Edge/Chrome），或 Spotify、Apple Music、QQ 音乐。网易云 PC 客户端 3.x 默认不推送播放信息，识别不到请换网页版或搭配 BetterNCM 的 SMTC 插件（如 InfLink-rs）。");
                     Section("歌词显示与同步");
                     changed |= ImGui.Checkbox("显示翻译行", ref c.Translation);
@@ -274,11 +300,122 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
                     changed |= DrawInstrumental();
                     ImGui.EndTabItem();
                 }
+                if (galleryUi != null)
+                {
+                    var tabFlags = FocusGalleryTab ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
+                    FocusGalleryTab = false;
+                    if (ImGui.BeginTabItem("世界图片", tabFlags))
+                    {
+                        ImGui.PushID("gallery");
+                        try { changed |= galleryUi.Draw(depthStatusFor?.Invoke("gallery") ?? "已关闭"); }
+                        finally { ImGui.PopID(); }
+                        ImGui.EndTabItem();
+                    }
+                }
+                if (ImGui.BeginTabItem("悬浮板"))
+                {
+                    changed |= DrawBoardSettings(depthStatusFor?.Invoke("board") ?? "已关闭", holoBoardYielding);
+                    ImGui.EndTabItem();
+                }
                 ImGui.EndTabBar();
             }
         }
         ImGui.End();
         return changed;
+    }
+
+    internal string BoardStatus => !c.Board.Enabled ? "已关闭" : scene.Board.Mode switch
+    {
+        BoardMode.Stay => "原地留驻",
+        BoardMode.Showcase => "眼前展示",
+        BoardMode.Orbit => "停步环绕",
+        _ => c.Board.LeftShoulder ? "左肩跟随" : "右肩跟随",
+    };
+
+    private bool DrawBoardSettings(string depthStatus, bool holoBoardYielding)
+    {
+        var b = c.Board;
+        if (holoBoardYielding)
+        {
+            ImGui.TextColored(new Vector4(0.55f, 0.85f, 1f, 1f),
+                "已检测到 WorldHolo 悬浮板正在启用并独占接管，本插件内置悬浮板已自动退让（在 WorldHolo 中停用悬浮板后自动恢复）。");
+            ImGui.Separator();
+        }
+        bool changed = ImGui.Checkbox("启用随行悬浮板", ref b.Enabled);
+        if (changed && !b.Enabled) scene.Board.Reset();
+        ImGui.SameLine();
+        ImGui.TextDisabled(holoBoardYielding && b.Enabled ? "已退让给 WorldHolo" : BoardStatus);
+        ImGui.BeginDisabled(!b.Enabled);
+        BoardButtons();
+        ImGui.EndDisabled();
+        changed |= ImGui.Checkbox("显示迷你控制条", ref b.ShowBar);
+        if (DepthOcclusionRenderer.Included)
+        {
+            changed |= ImGui.Checkbox("[实验性] 留驻/展示时 3D 深度遮挡", ref b.DepthOcclusion);
+            string hint = !b.DepthOcclusion ? "已关闭"
+                : scene.Board.Mode is not (BoardMode.Stay or BoardMode.Showcase) && !scene.Frozen
+                    ? "当前为跟随/环绕模式，暂不遮挡（切为留驻或冻结时自动生效）"
+                    : depthStatus == "已关闭" ? "等待可见的 3D 世界内容" : depthStatus;
+            SmallHint($"3D 深度状态：{hint}");
+        }
+        Section("位置与跟随");
+        int shoulder = b.LeftShoulder ? 1 : 0;
+        if (Choice("肩侧", ref shoulder, ["右肩", "左肩"])) { b.LeftShoulder = shoulder == 1; changed = true; }
+        changed |= ImGui.SliderFloat("肩侧距离（米）", ref b.Side, 0.2f, 3, "%.2f");
+        changed |= ImGui.SliderFloat("前后偏移（米）", ref b.Forward, -3, 3, "%.2f");
+        changed |= ImGui.SliderFloat("离地高度（米）", ref b.Height, 0.3f, 3.5f, "%.2f");
+        int facing = b.FacePlayerHeading ? 1 : 0;
+        if (Choice("朝向", ref facing, ["阻尼面向镜头", "跟随角色朝向"])) { b.FacePlayerHeading = facing == 1; changed = true; }
+        changed |= ImGui.Checkbox("停步后自动环绕", ref b.AutoOrbit);
+        Section("星轨悬镜");
+        SmallHint("正文与译文同步「文字与星光」的字体、配色、发光和扫光。");
+        changed |= ImGui.SliderFloat("悬浮板尺寸倍率", ref b.Scale, 0.5f, 2, "%.2f");
+        changed |= ImGui.SliderFloat("正文字号倍率", ref b.TextScale, 0.5f, 2, "%.2f");
+        changed |= ImGui.ColorEdit3("星轨弧环颜色", ref b.RingColor);
+        changed |= ImGui.SliderFloat("星轨透明度", ref b.RingOpacity, 0, 1, "%.2f");
+        changed |= ImGui.ColorEdit3("星芒光核颜色", ref b.CoreColor);
+        return changed;
+    }
+
+    private void BoardButtons()
+    {
+        if (ImGui.SmallButton("跟随")) scene.Board.SetMode(BoardMode.Follow);
+        ImGui.SameLine();
+        if (ImGui.SmallButton("留驻")) scene.Board.SetMode(BoardMode.Stay);
+        ImGui.SameLine();
+        if (ImGui.SmallButton("环绕")) scene.Board.ToggleMode(BoardMode.Orbit);
+    }
+
+    private float barAlpha = 0.38f;
+    internal void DrawBoardBar()
+    {
+        ImGui.SetNextWindowPos(ImGui.GetMainViewport().WorkPos + new Vector2(32, 160), ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowBgAlpha(0.52f);
+        ImGui.PushStyleVar(ImGuiStyleVar.Alpha, barAlpha);
+        if (ImGui.Begin("悬浮板控制条###WorldLyricsBoardBar", ImGuiWindowFlags.NoTitleBar | ImGuiWindowFlags.NoResize |
+            ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoFocusOnAppearing |
+            ImGuiWindowFlags.NoDocking))
+        {
+            var origin = ImGui.GetCursorScreenPos();
+            float h = ImGui.GetTextLineHeight();
+            ImGui.InvisibleButton("##拖动", new Vector2(h * 0.85f, h));
+            var list = ImGui.GetWindowDrawList();
+            uint color = ImGui.GetColorU32(ImGuiCol.TextDisabled);
+            for (int i = 0; i < 2; i++)
+            {
+                var top = origin + new Vector2(h * (0.28f + 0.21f * i), h * 0.20f);
+                list.AddLine(top, top + new Vector2(0, h * 0.60f), color);
+            }
+            bool dragging = ImGui.IsItemActive() && ImGui.IsMouseDragging(ImGuiMouseButton.Left);
+            if (dragging) ImGui.SetWindowPos(ImGui.GetWindowPos() + ImGui.GetIO().MouseDelta);
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip("拖动控制条");
+            ImGui.SameLine();
+            BoardButtons();
+            barAlpha = float.Lerp(barAlpha, dragging || ImGui.IsWindowHovered() ? 1 : 0.38f,
+                1 - MathF.Exp(-10 * ImGui.GetIO().DeltaTime));
+        }
+        ImGui.End();
+        ImGui.PopStyleVar();
     }
 
     private bool DrawInstrumental()
@@ -358,12 +495,19 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
         if (ImGui.Button("全清勾选")) picked.Clear();
         if (ImGui.BeginChild("##LyricsList", new Vector2(0, 155)))
         {
+            int rendered = 0;
             for (int i = 0; i < pickerSheet.Lines.Length; i++)
             {
                 var lyric = pickerSheet.Lines[i];
                 if (string.IsNullOrWhiteSpace(lyric.Original) ||
                     !(lyric.Original.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
                       lyric.Translation.Contains(filter, StringComparison.OrdinalIgnoreCase))) continue;
+                if (rendered == 512)
+                {
+                    ImGui.TextUnformatted("仅显示前 512 条匹配歌词，可输入更具体的关键词。");
+                    break;
+                }
+                rendered++;
                 ImGui.PushID(i);
                 bool selected = picked.Contains(i);
                 if (ImGui.Checkbox("##Pick", ref selected))
@@ -533,12 +677,17 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
                 if (ImGui.Selectable(name, texture == name)) texture = name;
             ImGui.EndCombo();
         }
-        ImGui.TextWrapped(particles.DirectoryPath);
-        if (ImGui.Button("刷新本地粒子")) particles.Refresh();
-        ImGui.TextWrapped(particles.Status);
+        DrawTextureLibrary();
         if (texture.Length != 0 && !particles.Contains(texture))
             ImGui.TextUnformatted("所选贴图不可用，已回退到圆形光点。");
         return texture != before;
+    }
+
+    private void DrawTextureLibrary()
+    {
+        ImGui.TextWrapped(particles.DirectoryPath);
+        if (ImGui.Button("刷新本地粒子")) particles.Refresh();
+        ImGui.TextWrapped(particles.Status);
     }
 
     private bool DrawInteraction()
@@ -713,30 +862,37 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
         return changed;
     }
 
-    private static readonly string[] Decorations = ["无", "上下细分割线", "左侧细竖线标尺", "柔边半透明底条"];
+    internal static readonly (DecorationKind Kind, string Label)[] Decorations = [
+        (DecorationKind.None, "无"),
+        (DecorationKind.OrbitalSingle, "星轨刻度徽（单边）"),
+        (DecorationKind.OnsetSingle, "起音弦徽（单边）"),
+        (DecorationKind.OrbitalDual, "星轨微纹（双边）"),
+        (DecorationKind.TuningPinDual, "音叉折光（双边）"),
+        (DecorationKind.ResonanceDual, "流光星芒（双边）"),
+    ];
+    private static readonly string[] DecorationNames = Decorations.Select(d => d.Label).ToArray();
 
     private void DrawDecoration()
     {
-        int kind = (int)c.Raster.Decoration;
-        if (ImGui.Combo("装饰", ref kind, Decorations, Decorations.Length))
-            c.Raster = c.Raster with { Decoration = (DecorationKind)kind };
-        if (c.Raster.Decoration == DecorationKind.None) return;
+        int index = Array.FindIndex(Decorations, d => d.Kind == c.Raster.Decoration);
+        if (index < 0) index = 0;
+        if (ImGui.Combo("装饰", ref index, DecorationNames, DecorationNames.Length))
+            c.Raster = c.Raster with { Decoration = Decorations[index].Kind };
+        if (!RasterStyle.IsActiveDecoration(c.Raster.Decoration) || c.Raster.Decoration == DecorationKind.None) return;
         ImGui.Indent();
         var decorationColor = c.Raster.DecorationColor;
-        if (ImGui.ColorEdit3("装饰颜色", ref decorationColor))
+        if (ImGui.ColorEdit3("静默底色", ref decorationColor))
             c.Raster = c.Raster with { DecorationColor = decorationColor };
-        var decorationWidth = c.Raster.DecorationWidth;
-        if (ImGui.SliderFloat("线宽 / 柔边 (px)", ref decorationWidth, 0.5f, 12, "%.2f", ImGuiSliderFlags.AlwaysClamp))
+        var decorationWidth = Math.Clamp(c.Raster.DecorationWidth, 0.5f, 8f);
+        if (ImGui.SliderFloat("装饰尺寸", ref decorationWidth, 0.5f, 8f, "%.2f", ImGuiSliderFlags.AlwaysClamp))
             c.Raster = c.Raster with { DecorationWidth = decorationWidth };
-        var decorationRadius = c.Raster.DecorationRadius;
-        if (ImGui.SliderFloat("装饰圆角 (px)", ref decorationRadius, 0, 32, "%.2f", ImGuiSliderFlags.AlwaysClamp))
-            c.Raster = c.Raster with { DecorationRadius = decorationRadius };
         var decorationPadding = c.Raster.DecorationPadding;
-        if (ImGui.SliderFloat("装饰内边距 (px)", ref decorationPadding, 0, 32, "%.2f", ImGuiSliderFlags.AlwaysClamp))
+        if (ImGui.SliderFloat("与文字间距 (px)", ref decorationPadding, 0, 32, "%.1f", ImGuiSliderFlags.AlwaysClamp))
             c.Raster = c.Raster with { DecorationPadding = decorationPadding };
         var decorationOpacity = c.Raster.DecorationOpacity;
-        if (ImGui.SliderFloat("装饰透明度", ref decorationOpacity, 0, 1, "%.2f", ImGuiSliderFlags.AlwaysClamp))
+        if (ImGui.SliderFloat("静默透明度", ref decorationOpacity, 0, 1, "%.2f", ImGuiSliderFlags.AlwaysClamp))
             c.Raster = c.Raster with { DecorationOpacity = decorationOpacity };
+        SmallHint("设为 0 时平时隐身；生产 / 采集状态反馈由下方『昼夜与生活玩法联动』中的开关控制。");
         ImGui.Unindent();
     }
 
@@ -747,12 +903,37 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
         string label = active != null && active.Style == VisualStyle.Capture(c) ? active.Name : "自定义参数";
         if (ImGui.BeginCombo("风格预设", label))
         {
-            foreach (var preset in Configuration.BuiltIns.Concat(c.CustomPresets))
-                if (ImGui.Selectable(preset.Name, preset.Name == label))
+            var list = c.ActivePresets.ToArray();
+            if (list.Length == 0)
+            {
+                ImGui.TextDisabled("暂无预设（可在下方输入名称保存新预设）");
+            }
+            else
+            {
+                float deleteWidth = ImGui.CalcTextSize("删除").X + ImGui.GetStyle().FramePadding.X * 2f;
+                float gap = ImGui.GetStyle().ItemSpacing.X;
+                for (int i = 0; i < list.Length; i++)
                 {
-                    changed |= c.ApplyPreset(preset.Name);
-                    presetName = c.CustomPresets.Contains(preset) ? preset.Name : "";
+                    var preset = list[i];
+                    ImGui.PushID(i);
+                    float rowWidth = Math.Max(48f, ImGui.GetContentRegionAvail().X - deleteWidth - gap);
+                    if (ImGui.Selectable(preset.Name, preset.Name == label, ImGuiSelectableFlags.None, new Vector2(rowWidth, 0)))
+                    {
+                        changed |= c.ApplyPreset(preset.Name);
+                        presetName = c.CustomPresets.Contains(preset) ? preset.Name : "";
+                    }
+                    ImGui.SameLine(0, gap);
+                    if (ImGui.SmallButton("删除"))
+                    {
+                        if (c.DeletePreset(preset.Name))
+                        {
+                            if (Configuration.SameName(presetName, preset.Name)) presetName = "";
+                            changed = true;
+                        }
+                    }
+                    ImGui.PopID();
                 }
+            }
             ImGui.EndCombo();
         }
         ImGui.InputText("自定义预设名称", ref presetName, 128);
@@ -761,14 +942,6 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
         bool custom = existing != null && c.CustomPresets.Contains(existing);
         ImGui.BeginDisabled(name.Length == 0 || existing != null && !custom);
         if (ImGui.Button(custom ? "覆盖自定义预设" : "保存自定义预设")) changed |= c.SavePreset(name);
-        ImGui.EndDisabled();
-        ImGui.SameLine();
-        ImGui.BeginDisabled(!custom);
-        if (ImGui.Button("删除自定义预设"))
-        {
-            changed |= c.DeletePreset(name);
-            presetName = "";
-        }
         ImGui.EndDisabled();
         if (ImGui.Button("导出分享码到剪贴板"))
         {

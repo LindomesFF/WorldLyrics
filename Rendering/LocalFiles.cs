@@ -5,6 +5,25 @@ namespace WorldLyrics.Rendering;
 
 internal static class LocalFiles
 {
+    internal static bool TryResolveLocalPath(string? raw, out string fullPath)
+    {
+        fullPath = "";
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        string trimmed = raw.Trim();
+        if (!HasDriveRoot(trimmed) || trimmed.IndexOf(':', 2) >= 0) return false;
+        try
+        {
+            string resolved = Path.GetFullPath(trimmed);
+            if (!HasDriveRoot(resolved)) return false;
+            fullPath = resolved;
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException) { return false; }
+
+        static bool HasDriveRoot(string path) => path.Length >= 3 && char.IsAsciiLetter(path[0]) &&
+            path[1] == ':' && path[2] is '\\' or '/';
+    }
+
     // Keep every component from the volume root to the catalog parent open while a decoder uses a path.
     // Refusing delete sharing on those directories prevents a checked component from being swapped for a junction.
     internal sealed class DirectoryChain : IDisposable

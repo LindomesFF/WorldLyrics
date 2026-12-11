@@ -4,6 +4,8 @@ namespace WorldLyrics.Rendering;
 
 internal static class PerspectivePlane
 {
+    internal static bool IsBackFacing(Vector3 eye, Vector3 center, Vector3 normal) => Vector3.Dot(eye - center, normal) < 0;
+
     internal const float Near = 1.30f;
     internal const float FadeRange = 1.45f;
     internal const int CurvedColumns = 24;
@@ -34,7 +36,8 @@ internal static class PerspectivePlane
                                  Vector3 center, Vector3 right, Vector3 up,
                                  Vector2 uvMin, Vector2 uvMax, uint tint, RippleField wave = default,
                                  Vector3 waveAxis = default, bool ring = false, bool flip = false, float reveal = 1,
-                                 SweepDirection direction = SweepDirection.LeftToRight, MeteorWipe wipe = default)
+                                 SweepDirection direction = SweepDirection.LeftToRight, MeteorWipe wipe = default,
+                                 GlyphLighting lighting = default)
     {
         if (((tint >> 24) & 0xFFu) == 0 || reveal <= 0) return;
         float edge = reveal * (1 + RevealWidth);
@@ -65,12 +68,17 @@ internal static class PerspectivePlane
             return x0+reach < bound*origin.Z && x1+reach < bound*b.Z &&
                    x2+reach < bound*end.Z && x3+reach < bound*d.Z;
         }
-        int nx = wave.Curvature == 0 ? 1 : CurvedColumns;
+        int nx = Math.Max(lighting.Columns, wave.Curvature == 0 ? 1 : CurvedColumns);
         int ny = 1;
+        if (wave.FishingBite)
+        {
+            nx = Math.Max(nx, 32);
+            ny = Math.Max(ny, 12);
+        }
         if (wave.HasImpact)
         {
-            nx = Math.Max(nx, Math.Clamp((int)MathF.Ceiling(wave.Size.X * wave.Frequency * 5), 4, 64));
-            ny = Math.Max(ny, Math.Clamp((int)MathF.Ceiling(wave.Size.Y * wave.Frequency * 5), 4, 20));
+            nx = Math.Max(nx, Math.Clamp((int)MathF.Ceiling(wave.Size.X * wave.Frequency * 5), 32, 64));
+            ny = Math.Max(ny, Math.Clamp((int)MathF.Ceiling(wave.Size.Y * wave.Frequency * 5), 12, 20));
         }
         if (wipe.Active)
         {
@@ -94,6 +102,7 @@ internal static class PerspectivePlane
             return wipe.Active ? vertex with { Ring = wipe.Weight(flip ? 1 - x : x) } : vertex;
         }
 
+        int firstVertex = list.VtxBuffer.Size;
         Span<Vertex> previous = stackalloc Vertex[nx+1];
         Span<Vertex> current = stackalloc Vertex[nx+1];
         for (int x = 0; x <= nx; x++) previous[x] = Grid((float)x/nx, 0);
@@ -138,6 +147,19 @@ internal static class PerspectivePlane
                 }
             }
             var swap = previous; previous = current; current = swap;
+        }
+        if (lighting.Cue == LifestyleCue.Poor)
+        {
+            // Shade the final, clipped vertices. Each extrusion slice has the same face UVs.
+            for (int i = firstVertex; i < list.VtxBuffer.Size; i++)
+            {
+                var vertex = list.VtxBuffer[i];
+                float shade = lighting.Shade((vertex.Uv.X - uvMin.X) / (uvMax.X - uvMin.X));
+                uint c = vertex.Col;
+                vertex.Col = (c & 0xFF000000u) | ((uint)(((c >> 16) & 255) * shade) << 16) |
+                    ((uint)(((c >> 8) & 255) * shade) << 8) | (uint)((c & 255) * shade);
+                list.VtxBuffer[i] = vertex;
+            }
         }
     }
 
@@ -197,9 +219,10 @@ internal static class PerspectivePlane
                 var b = list.VtxBuffer[v+1];
                 var c = list.VtxBuffer[v+2];
                 var d = list.VtxBuffer[v+3];
-                DrawBandTriangle(list, texture, a,b,c, left,right, from,to, tint, TextRaster.FaceUvMax.Y);
+                bool hasDepth = DepthCapture.TryGetQuadInvW(list, v, out float wa, out float wb, out float wc, out float wd);
+                DrawBandTriangle(list, texture, a,b,c, left,right, from,to, tint, TextRaster.FaceUvMax.Y, hasDepth, wa, wb, wc);
                 if (c.Pos != d.Pos)
-                    DrawBandTriangle(list, texture, a,c,d, left,right, from,to, tint, TextRaster.FaceUvMax.Y);
+                    DrawBandTriangle(list, texture, a,c,d, left,right, from,to, tint, TextRaster.FaceUvMax.Y, hasDepth, wa, wc, wd);
             }
         }
     }
@@ -220,7 +243,9 @@ internal static class PerspectivePlane
         if (near >= edge) return;
         if (far + RevealWidth <= edge)
         {
+            int quadStart = list.VtxBuffer.Size;
             list.AddImageQuad(texture, sa,sb,sc,sd, a.Uv,b.Uv,c.Uv,d.Uv, tint);
+            DepthCapture.RecordQuad(list, quadStart, a.Clip.Z, b.Clip.Z, c.Clip.Z, d.Clip.Z);
             if (ring) FeatherRing(list, a.Ring,b.Ring,c.Ring,d.Ring);
             return;
         }
@@ -231,6 +256,11 @@ internal static class PerspectivePlane
         var pb = Projected(b,sb);
         var pc = Projected(c,sc);
         var pd = Projected(d,sd);
+        bool captureDepth = DepthCapture.ActiveFor(list);
+        float wa = captureDepth ? DepthCapture.Reciprocal(a.Clip.Z) : 0f;
+        float wb = captureDepth ? DepthCapture.Reciprocal(b.Clip.Z) : 0f;
+        float wc = captureDepth ? DepthCapture.Reciprocal(c.Clip.Z) : 0f;
+        float wd = captureDepth ? DepthCapture.Reciprocal(d.Clip.Z) : 0f;
         // Clip the same screen-space triangles ImGui uses for the fully visible face.
         // Three linear spans approximate smoothstep while preserving the original glyph UVs.
         float solid = edge - RevealWidth;
@@ -260,24 +290,31 @@ internal static class PerspectivePlane
         {
             if (right <= left) return;
             uint color = tint | 0xFF000000u; // Source alpha already includes lens fade and ripple weight.
-            DrawBandTriangle(list, texture, pa,pb,pc, left,right, from,to, color);
-            if (sc != sd) DrawBandTriangle(list, texture, pa,pc,pd, left,right, from,to, color);
+            DrawBandTriangle(list, texture, pa,pb,pc, left,right, from,to, color, 0, captureDepth, wa, wb, wc);
+            if (sc != sd) DrawBandTriangle(list, texture, pa,pc,pd, left,right, from,to, color, 0, captureDepth, wa, wc, wd);
         }
     }
 
+    private struct BandVert(ImDrawVert vert, float invW)
+    {
+        public ImDrawVert Vert = vert;
+        public float InvW = invW;
+    }
+
     private static void DrawBandTriangle(ImDrawListPtr list, ImTextureID texture, ImDrawVert a, ImDrawVert b,
-        ImDrawVert c, float left, float right, float from, float to, uint tint, float vOffset = 0)
+        ImDrawVert c, float left, float right, float from, float to, uint tint, float vOffset = 0,
+        bool hasDepth = false, float wa = 0, float wb = 0, float wc = 0)
     {
         if (MathF.Max(a.Uv.X, MathF.Max(b.Uv.X,c.Uv.X)) <= left ||
             MathF.Min(a.Uv.X, MathF.Min(b.Uv.X,c.Uv.X)) >= right) return;
-        Span<ImDrawVert> half = stackalloc ImDrawVert[4];
-        Span<ImDrawVert> band = stackalloc ImDrawVert[5];
-        int n = ClipU([a,b,c], half, left, keepGreater: true);
+        Span<BandVert> half = stackalloc BandVert[4];
+        Span<BandVert> band = stackalloc BandVert[5];
+        int n = ClipU([new(a, wa), new(b, wb), new(c, wc)], half, left, keepGreater: true);
         if (n < 3) return;
         n = ClipU(half[..n], band, right, keepGreater: false);
         for (int i = 0; i < n; i++)
         {
-            ref var v = ref band[i];
+            ref var v = ref band[i].Vert;
             float weight = float.Lerp(from, to, Math.Clamp((v.Uv.X - left) / (right - left), 0, 1));
             v.Col = (tint & 0x00FFFFFFu) | ScaleAlpha(tint, (v.Col >> 24) / 255f * weight);
             v.Uv.Y += vOffset;
@@ -285,29 +322,31 @@ internal static class PerspectivePlane
         for (int i = 2; i < n; i++)
         {
             var p = band[0]; var q = band[i-1]; var r = band[i];
-            if (((p.Col | q.Col | r.Col) >> 24) == 0) continue;
+            if (((p.Vert.Col | q.Vert.Col | r.Vert.Col) >> 24) == 0) continue;
             int start = list.VtxBuffer.Size;
-            list.AddImageQuad(texture, p.Pos,q.Pos,r.Pos,r.Pos, p.Uv,q.Uv,r.Uv,r.Uv, tint);
-            list.VtxBuffer[start] = p;
-            list.VtxBuffer[start+1] = q;
-            list.VtxBuffer[start+2] = r;
-            list.VtxBuffer[start+3] = r;
+            list.AddImageQuad(texture, p.Vert.Pos,q.Vert.Pos,r.Vert.Pos,r.Vert.Pos, p.Vert.Uv,q.Vert.Uv,r.Vert.Uv,r.Vert.Uv, tint);
+            list.VtxBuffer[start] = p.Vert;
+            list.VtxBuffer[start+1] = q.Vert;
+            list.VtxBuffer[start+2] = r.Vert;
+            list.VtxBuffer[start+3] = r.Vert;
+            if (hasDepth) DepthCapture.RecordQuadInvW(list, start, p.InvW, q.InvW, r.InvW, r.InvW);
         }
     }
 
-    private static int ClipU(ReadOnlySpan<ImDrawVert> input, Span<ImDrawVert> output, float edge, bool keepGreater)
+    private static int ClipU(ReadOnlySpan<BandVert> input, Span<BandVert> output, float edge, bool keepGreater)
     {
         int count = 0;
         var prev = input[^1];
         foreach (var current in input)
         {
-            float from = prev.Uv.X - edge, to = current.Uv.X - edge;
+            float from = prev.Vert.Uv.X - edge, to = current.Vert.Uv.X - edge;
             if (from * to < 0)
             {
                 float t = from / (from - to);
-                output[count++] = new ImDrawVert { Pos = Vector2.Lerp(prev.Pos, current.Pos, t),
-                    Uv = new(edge, float.Lerp(prev.Uv.Y, current.Uv.Y, t)),
-                    Col = (uint)MathF.Round(float.Lerp(prev.Col >> 24, current.Col >> 24, t)) << 24 };
+                output[count++] = new(new ImDrawVert { Pos = Vector2.Lerp(prev.Vert.Pos, current.Vert.Pos, t),
+                    Uv = new(edge, float.Lerp(prev.Vert.Uv.Y, current.Vert.Uv.Y, t)),
+                    Col = (uint)MathF.Round(float.Lerp(prev.Vert.Col >> 24, current.Vert.Col >> 24, t)) << 24 },
+                    float.Lerp(prev.InvW, current.InvW, t));
             }
             if (keepGreater ? to >= 0 : to <= 0) output[count++] = current;
             prev = current;

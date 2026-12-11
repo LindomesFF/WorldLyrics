@@ -25,7 +25,9 @@ static class Program
         Release023.Run();
         Release024.Run();
         Release0212.Run();
+        CompanionBoardTests.Run();
         LyricLookupTests.Run();
+        GalleryTests.Run();
         foreach (string linkedConfig in args)
         {
             using var catalog = new FontCatalog(linkedConfig);
@@ -102,7 +104,21 @@ static class Program
         cfg.Raster = cfg.Raster with { Bold = true, Gradient = true };
         Check(cfg.SavePreset("Test") && cfg.ApplyPreset(names[0]) && cfg.ApplyPreset("test") &&
               cfg.Raster.Bold && cfg.Raster.Gradient, "full custom style");
-        Console.WriteLine("PASS  Config migration, seven wolf presets, backface defaults and saved overrides");
+        Check(cfg.DeletePreset("test") && !cfg.DeletePreset("test") && cfg.PresetName == "", "delete custom preset");
+        Check(cfg.ApplyPreset(names[1]) && cfg.DeletePreset(names[1]) && !cfg.DeletePreset(names[1]) &&
+              cfg.PresetName == "" && !cfg.ApplyPreset(names[1]) &&
+              cfg.ActivePresets.Select(p => p.Name).SequenceEqual(names.Where(n => n != names[1])),
+              "delete built-in preset removes it from active dropdown and lookup");
+        var persistedDel = JsonConvert.DeserializeObject<Configuration>(JsonConvert.SerializeObject(cfg))!;
+        Check(!persistedDel.Migrate() && !persistedDel.ApplyPreset(names[1]) &&
+              persistedDel.ActivePresets.Count() == names.Length - 1, "deleted built-in preset persists across reload");
+        Check(persistedDel.SavePreset(names[1]) && persistedDel.ApplyPreset(names[1]) &&
+              persistedDel.DeletePreset(names[1]) && !persistedDel.ApplyPreset(names[1]),
+              "deleted built-in name can be reused as custom and deleted again");
+        foreach (string remaining in names.Where(n => n != names[1]))
+            Check(persistedDel.DeletePreset(remaining), "delete remaining built-in " + remaining);
+        Check(!persistedDel.ActivePresets.Any(), "all seven built-in presets can be deleted permanently");
+        Console.WriteLine("PASS  Config migration, seven wolf presets, deletable built-in/custom presets, backface defaults and saved overrides");
     }
 
     static void Shares()
@@ -114,9 +130,9 @@ static class Program
                 Italic = true, LetterSpacing = 3, LineSpacing = 5, TranslationFont = "Arial", TranslationOwnColor = true,
                 TranslationColor = Vector3.UnitY, TranslationScale = 1.1f, TranslationOpacity = 0.65f,
                 Outline = true, OutlineWidth = 5, OutlineColor = Vector3.UnitZ, Shadow = true, ShadowOpacity = 0.75f,
-                ShadowColor = Vector3.UnitX, ShadowX = -8, ShadowY = 12, Decoration = DecorationKind.SoftBar,
-                DecorationWidth = 4, DecorationPadding = 12, DecorationColor = Vector3.UnitY,
-                DecorationRadius = 11, DecorationOpacity = 0.15f } };
+                ShadowColor = Vector3.UnitX, ShadowX = -8, ShadowY = 12, Decoration = DecorationKind.OrbitalDual,
+                DecorationWidth = 2.2f, DecorationPadding = 12, DecorationColor = Vector3.UnitY,
+                DecorationRadius = 11, DecorationOpacity = 0.45f } };
         string code = StyleShare.Export(c);
         var dest = new Configuration { Enabled = false, OffsetMs = -123, Distance = 30 };
         dest.SavePreset("kept");
@@ -156,7 +172,19 @@ static class Program
         Edit("Raster.TranslationOpacity", -1, true);
         Check(dest.Raster.TranslationOpacity == 0.3f, "opacity clamp");
         Edit("Raster", null, false);
+        foreach (int retired in new[] { 1, 2, 3 })
+        {
+            Edit("Raster.Decoration", retired, true);
+            Check(dest.Raster.Decoration == DecorationKind.None, "retired decoration share repairs to None " + retired);
+        }
+        foreach (var activeKind in new[] { DecorationKind.OrbitalSingle, DecorationKind.OnsetSingle,
+            DecorationKind.OrbitalDual, DecorationKind.TuningPinDual, DecorationKind.ResonanceDual })
+        {
+            Edit("Raster.Decoration", (int)activeKind, true);
+            Check(dest.Raster.Decoration == activeKind, "active ornament share round-trip " + activeKind);
+        }
         Edit("Raster.Decoration", 15, false);
+        Edit("Raster.Decoration", -1, false);
         Edit("Raster.OutlineWidth", "NaN", false);
         Edit("Font", new string('a', 161), false);
         foreach (var invalid in new string?[] { null, "", "WL9:{}", "WL1:{}", "WL1:null", "WL1:{",
@@ -304,16 +332,74 @@ static class Program
             Check(darkened > 20 && SameMask(bright, shadowed), "dark shadow visible within fully opaque glow");
             cfg.GlowStrength = 0;
             cfg.Color = Vector3.UnitX;
-            foreach (var mode in new[] { DecorationKind.Rules, DecorationKind.Ruler, DecorationKind.SoftBar })
+            var activeKinds = new[]
+            {
+                DecorationKind.OrbitalSingle, DecorationKind.OnsetSingle,
+                DecorationKind.OrbitalDual, DecorationKind.TuningPinDual, DecorationKind.ResonanceDual,
+            };
+            Check(SettingsUi.Decorations.Select(d => d.Kind).SequenceEqual([DecorationKind.None, .. activeKinds]),
+                  "UI lists None plus all five side ornaments");
+            foreach (string legacyDeco in new[] { "1", "2", "3", "\"Rules\"", "\"Ruler\"", "\"SoftBar\"" })
+            {
+                var migrated = JsonConvert.DeserializeObject<Configuration>(
+                    $"{{\"Version\":11,\"Raster\":{{\"Decoration\":{legacyDeco}}}}}")!;
+                Check(migrated.Migrate() && migrated.Raster.Decoration == DecorationKind.None && !migrated.Migrate(),
+                      "retired simple decoration migrates to None: " + legacyDeco);
+            }
+            cfg.Raster = new();
+            var undecorated = Render();
+            var ornamentAtlases = new List<byte[]>();
+            foreach (var mode in activeKinds)
             {
                 cfg.Raster = new() { Decoration = mode, DecorationColor = Vector3.UnitY, DecorationOpacity = 0.8f };
-                var decorated = Render();
-                Check(HasRgb(decorated, (r,g,b) => g > 220 && r < 10 && b < 10) && SameMask(baseline, decorated), "decoration " + mode);
+                var pureGlyphs = Render();
+                Check(pureGlyphs.Rgba.SequenceEqual(undecorated.Rgba) &&
+                      pureGlyphs.InkBounds.X < 0 && pureGlyphs.InkBounds.Z > 0 &&
+                      pureGlyphs.InkBounds.Y < 0 && pureGlyphs.InkBounds.W > 0, "pure lyric atlas and tight ink bounds " + mode);
+
+                var atlas = SideOrnament.Make(mode);
+                Check(atlas.Width == SideOrnament.ZoneWidth && atlas.Height == SideOrnament.AtlasHeight &&
+                      atlas.Rgba.Length == SideOrnament.ZoneWidth * SideOrnament.AtlasHeight * 4, "ornament atlas dimensions " + mode);
+                bool hasEtch = false, hasBody = false, hasCore = false;
+                for (int y = 0; y < SideOrnament.ZoneHeight; y++)
+                for (int x = 0; x < SideOrnament.ZoneWidth; x++)
+                {
+                    int k0 = (y * SideOrnament.ZoneWidth + x) * 4;
+                    if (atlas.Rgba[k0 + 3] > 40)
+                    {
+                        Check(atlas.Rgba[k0] == 0 && atlas.Rgba[k0 + 1] == 0 && atlas.Rgba[k0 + 2] == 0, "dark-etch zone is pure black");
+                        hasEtch = true;
+                    }
+                    int k1 = ((SideOrnament.ZoneHeight + SideOrnament.Gutter + y) * SideOrnament.ZoneWidth + x) * 4;
+                    if (atlas.Rgba[k1 + 3] > 120)
+                    {
+                        Check(atlas.Rgba[k1] == 255 && atlas.Rgba[k1 + 1] == 255 && atlas.Rgba[k1 + 2] == 255, "body zone is pure white");
+                        hasBody = true;
+                    }
+                    int k2 = ((2 * (SideOrnament.ZoneHeight + SideOrnament.Gutter) + y) * SideOrnament.ZoneWidth + x) * 4;
+                    if (atlas.Rgba[k2 + 3] > 140)
+                    {
+                        Check(atlas.Rgba[k2] == 255 && atlas.Rgba[k2 + 1] == 255 && atlas.Rgba[k2 + 2] == 255, "core zone is pure white");
+                        hasCore = true;
+                    }
+                }
+                for (int g = 0; g < SideOrnament.Gutter; g++)
+                for (int x = 0; x < SideOrnament.ZoneWidth; x++)
+                {
+                    Check(atlas.Rgba[((SideOrnament.ZoneHeight + g) * SideOrnament.ZoneWidth + x) * 4 + 3] == 0 &&
+                          atlas.Rgba[((2 * SideOrnament.ZoneHeight + SideOrnament.Gutter + g) * SideOrnament.ZoneWidth + x) * 4 + 3] == 0,
+                          "transparent gutter isolation " + mode);
+                }
+                Check(hasEtch && hasBody && hasCore && ornamentAtlases.All(prev => !prev.SequenceEqual(atlas.Rgba)),
+                      "distinct 3-zone ornament atlas " + mode);
+                ornamentAtlases.Add(atlas.Rgba);
             }
+            if (Environment.GetEnvironmentVariable("WORLDLYRICS_ORNAMENT_PREVIEW") is { Length: > 0 } previewPath)
+                DumpOrnamentPreview(previewPath, activeKinds);
             cfg.Raster = new() { Bold = true, Italic = true, LetterSpacing = 6, LineSpacing = 12 };
             var spaced = Render("Same\nSame");
             Check(spaced.Width > plain.Width && spaced.Height > plain.Height, "type style and spacing");
-            cfg.Raster = cfg.Raster with { Decoration = DecorationKind.SoftBar, DecorationPadding = 32, OutlineWidth = 8,
+            cfg.Raster = cfg.Raster with { Decoration = DecorationKind.ResonanceDual, DecorationPadding = 32, OutlineWidth = 8,
                 Outline = true, Shadow = true, ShadowX = 20, Gradient = true, TranslationScale = 1.2f };
             var largeText = string.Concat(Enumerable.Repeat("长行 e\u0301 🐺 ", 200));
             var largest = Render(largeText, largeText);
@@ -332,4 +418,54 @@ static class Program
 
     static bool SameMask(Pixels a, Pixels b) => a.Width == b.Width && a.Height == b.Height &&
         a.Rgba.AsSpan(a.Rgba.Length / 2).SequenceEqual(b.Rgba.AsSpan(b.Rgba.Length / 2));
+
+    static void DumpOrnamentPreview(string path, DecorationKind[] kinds)
+    {
+        int cellW = SideOrnament.ZoneWidth + 36, cellH = SideOrnament.ZoneHeight + 36;
+        int cols = kinds.Length, rows = 4; // Row 0: Sunlit Stone Idle, Row 1: Sunlit Ruby, Row 2: Dark Plaza Rainbow, Row 3: Dark Plaza Gold HQ
+        using var bmp = new System.Drawing.Bitmap(cols * cellW, rows * cellH, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        for (int col = 0; col < cols; col++)
+        {
+            var atlas = SideOrnament.Make(kinds[col]);
+            for (int row = 0; row < rows; row++)
+            {
+                var bg = row < 2 ? new Vector3(0.86f, 0.83f, 0.77f) : new Vector3(0.15f, 0.16f, 0.20f);
+                for (int y = 0; y < cellH; y++)
+                for (int x = 0; x < cellW; x++)
+                {
+                    float noise = 0.03f * MathF.Sin(x * 0.23f) * MathF.Cos(y * 0.19f);
+                    var c = Vector3.Clamp(bg + new Vector3(noise), Vector3.Zero, Vector3.One);
+                    int ox = x - (cellW - SideOrnament.ZoneWidth) / 2;
+                    int oy = y - (cellH - SideOrnament.ZoneHeight) / 2;
+                    if ((uint)ox < SideOrnament.ZoneWidth && (uint)oy < SideOrnament.ZoneHeight)
+                    {
+                        float etchA = atlas.Rgba[(oy * SideOrnament.ZoneWidth + ox) * 4 + 3] / 255f;
+                        float bodyA = atlas.Rgba[((SideOrnament.ZoneHeight + SideOrnament.Gutter + oy) * SideOrnament.ZoneWidth + ox) * 4 + 3] / 255f;
+                        float coreA = atlas.Rgba[((2 * (SideOrnament.ZoneHeight + SideOrnament.Gutter) + oy) * SideOrnament.ZoneWidth + ox) * 4 + 3] / 255f;
+                        float vFrac = oy / (float)SideOrnament.ZoneHeight;
+
+                        Vector3 bodyCol, coreCol;
+                        float bScale, cScale, eScale;
+                        if (row == 0) { bodyCol = Vector3.One; coreCol = Vector3.One; bScale = 0.78f; cScale = 0.72f; eScale = 0.48f; }
+                        else if (row == 1) { bodyCol = new(1f, 0.28f, 0.30f); coreCol = new(1f, 0.68f, 0.64f); bScale = 0.95f; cScale = 1f; eScale = 0.54f; }
+                        else if (row == 2)
+                        {
+                            bodyCol = SideOrnament.SampleOpalSpectrum(vFrac * 0.85f);
+                            coreCol = Vector3.Lerp(bodyCol, Vector3.One, 0.52f);
+                            bScale = 0.96f; cScale = 1f; eScale = 0.54f;
+                        }
+                        else { bodyCol = new(1f, 0.82f, 0.34f); coreCol = new(1f, 0.96f, 0.74f); bScale = 0.96f; cScale = 1f; eScale = 0.54f; }
+
+                        c = Vector3.Lerp(c, Vector3.Zero, Math.Clamp(etchA * eScale, 0f, 1f));
+                        c = Vector3.Lerp(c, bodyCol, Math.Clamp(bodyA * bScale, 0f, 1f));
+                        c = Vector3.Lerp(c, coreCol, Math.Clamp(coreA * cScale, 0f, 1f));
+                    }
+                    bmp.SetPixel(col * cellW + x, row * cellH + y, System.Drawing.Color.FromArgb(255,
+                        (int)(c.X * 255), (int)(c.Y * 255), (int)(c.Z * 255)));
+                }
+            }
+        }
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        bmp.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+    }
 }
