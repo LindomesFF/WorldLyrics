@@ -11,17 +11,49 @@ WorldLyrics places synchronized lyrics along your path in Final Fantasy XIV. Eac
 适用环境为 Windows x64、XIVLauncherCN、Dalamud 15.0.4.2（API 15）。本地编译需要 .NET 10 SDK。
 
 1. **开发版**　在项目根目录运行 `dotnet build -c Release -warnaserror`。打开 `/xlsettings` → 插件 → 本地插件（旧版为实验性 → 开发插件位置），添加 `bin\Release\net10.0-windows\WorldLyrics.dll` 的完整路径并保存，再到 `/xlplugins` 的已安装开发版插件中启用。保留 DLL 同目录的依赖和清单。[Dalamud CN 开发说明](https://ottercorp.github.io/faq/development.html)
-2. **已发布版本**　在项目首次发布后，将对应 GitHub 仓库地址加上 `/releases/latest/download/pluginmaster.json`，填入 Dalamud 的「自定义插件仓库」。保存后在插件安装器中搜索 WorldLyrics。
-3. 在野外输入 `/wlyrics` 或 `/wl`，点击「预览测试歌词」。六种生成位置分别为**镜头前方**、**角色前方**、**前方扇形随机**（默认）、**360° 周围随机**、**路侧广告牌（沿路两侧）**和**周身环绕漂浮**。可调节随机扩散角度、距离/高度浮动、字号、粒子、发光与消散时间。
+2. **已发布版本**　将 `https://github.com/LindomesFF/WorldLyrics/releases/latest/download/pluginmaster.json` 填入 Dalamud 的「自定义插件仓库」。保存后在插件安装器中搜索 WorldLyrics。
+3. 在野外输入 `/wlyrics` 或 `/wl`，点击「预览」。六种生成位置分别为**镜头前方**、**角色前方**、**前方扇形随机**（默认）、**360° 周围随机**、**路侧广告牌（沿路两侧）**和**周身环绕漂浮**。可调节随机扩散角度、距离/高度浮动、字号、粒子、发光与消散时间。
+
+### 隐私和联网
+
+默认允许 LRCLIB 在线查词。希望离线使用时，在「音乐与歌词 → 歌词来源」取消勾选所有在线平台，指定版本、补译和「切换版本」也会遵守这个选择。自动匹配命中本地 LRC 时不会联网。主动切换版本会搜索已启用的在线平台。歌词查询不上传本地文件、游戏角色或坐标。
+
+打开播放器菜单时会在本机读取其他媒体会话的标题，方便区分同名播放器。切换到图库页会显示已选目录中的缩略图。直播或分享截图时请留意这些内容。插件只接受本地磁盘上的图库和 LRC 目录。
+
+为与 WorldHolo 联动，同一客户端内的其他插件可通过 IPC 读取当前曲名、歌手、字幕、样式、配置目录和图库目录，也可请求查词。关闭世界飘字后，悬浮板和联动插件仍可使用已启用的歌词来源。分享摆拍或冻结场景前请检查其中的字幕内容。
 
 ### 播放器和歌词
 
+**防止视频抢歌**　默认跟随系统当前的播放器。识别到正在播放的歌曲后，即使其他软件开始放视频，插件仍跟着原播放器。暂停、继续和切换歌曲都保留当前选择，停止播放或关闭播放器后可以自动切换。明确标记为视频或图片的内容不会触发查词或生成曲名牌，手动锁定的播放器同样适用。启动时已暂停的歌曲会等到开始播放再查词。
+
+点击 `/wl` 顶部的歌名或「等待播放」，选一次播放器就会记住它。手动选择后，播放器关闭时会等待它重新出现。点同一位置选择「恢复自动跟随」即可解除。只在本地保存播放器标识，歌曲名和网页标题不写入这项设置。
+
+如果浏览器向 Windows 分别报告了多个播放会话，可以按标题选择。重启后同一软件有多个会话时，请重新选一次。如果浏览器只提供一个共享会话，插件无法区分其中的标签页。浏览器未标注媒体类型或将视频报告为音乐时，视频标题仍可能被识别为歌名。歌词平台授权、单曲选版和时间校准仍在「音乐与歌词」中设置。
+
 - **网易云音乐与其他播放器**　插件通过 Windows 系统媒体控制（SMTC）读取当前曲目与时间轴。浏览器网页版（Edge / Chrome / Firefox）、Spotify、Apple Music、QQ 音乐可直接识别；网易云音乐 PC 客户端 3.x 若未内置系统媒体推送，可使用网页版或搭配 BetterNCM 的 SMTC 插件（如 `InfLink-rs`）开启后切一次歌即可识别。
-- **进度校正**　插件用 SMTC 的位置和最后更新时间校准，并在两次上报间按播放速率用单调时钟推算。暂停时停止推进，拖动进度条时重新定位。偏移范围为 ±5000 ms，正数让歌词提前出现。
-- **本地 LRC**　在「音乐与歌词」中查看默认目录或填写自选目录。保存 UTF-8 编码的 `艺术家 - 曲名.lrc` 或 `曲名.lrc`，前者优先。中文翻译用同名的 `.zh.lrc`，按时间戳对齐。Windows 文件名中的非法字符替换成下划线。放入文件后点击「重新读取当前歌词」即可生效。
-- **在线来源**　本地文件优先，可选在线来源包括 LRCLIB（默认开）、网易云和 QQ 音乐公开接口（均默认关）。QQ 音乐播放时优先查询已启用的 QQ 音乐接口。在线查询会将匹配所需的歌曲信息发给相应服务。若未获取歌词，时长修正超过 2 秒时最多重查两次，空结果也会有限退避重试两次。各来源先按原严格时长匹配，曲名和歌手一致时可回退到相差 15 秒以内的最近版本。插件识别纯音乐标记，支持双语歌词并处理请求限流，检索失败时使用纯音乐展示设置。关闭全部三个在线来源后仅检索本地文件。[LRCLIB API](https://lrclib.net/docs)
-- **缓存**　成功匹配的在线结果保存在插件配置目录的 `lyrics-cache` 中，最多 256 项，有效期 30 天。在「音乐与歌词」点击「清理歌词缓存」可手动删除旧缓存，本地 LRC 和当前显示的歌词会保留。可选择 Windows 字体，也可将单个不超过 30 MiB 的 TTF / OTF 放入插件配置目录的 `fonts/` 顶层，在「字体与双语排版」刷新后选择带 `[本地]` 前缀的字体。位图按需生成，纹理缓存上限为 32 项、32 MiB，普通换曲与卸载时释放，飞散结束后解除对应纹理的占用。
-- **氛围模式**　支持 `{title}`、`{artist}`、`{album}`。首次识别后显示标题，默认每 32 秒或累计移动 75 米重现一次。可分别关闭重现、移动触发及氛围星光。「纯音乐展示模式」默认仅显示曲名。「仅飘图案」和「曲名 + 图案」复用世界空间的生成、动效与碰撞设置。图案默认每 4.5 秒生成一次，尺寸为当前字号的 1.5 倍，可跟随字幕粒子、随机或指定内置形状，也可选择 `particles/` 中的 PNG。
+- **进度校正**　插件用 SMTC 的位置和最后更新时间校准，并在两次上报间按播放速率用单调时钟推算。暂停时停止推进，拖动进度条时重新定位。全局偏移和「本曲校准」各可调整 ±5000 ms，两者相加。正数让歌词提前出现。「提前 100」「推迟 100」每次调整 100 ms，「归零」仅清除本曲偏移。
+- **双语歌词**　在「音乐与歌词」中启用，默认优先匹配带译文的歌词。先显示在线原文，缺译文时再从已启用的其他来源寻找双语版本。只有原文相符、时间接近且整首歌有足够多匹配行时才补译文，保留原来的时轴和字幕位置。自动模式命中本地 LRC 后不再联网。仅开启 LRCLIB 时没有额外的在线译文来源。
+- **更换版本**　播放时点击「切换版本」，在本地 LRC 和已启用的在线来源中查看候选。每个在线来源最多展示三个版本，附时间、歌词预览和来源编号。点击「选用」立即切换。按曲名、歌手和专辑记住版本与偏移，切换播放器仍有效。指定版本优先于自动匹配，来源关闭或暂时不可用时临时回退。「恢复自动匹配」保留本曲偏移。
+- **本地 LRC**　点击「音乐与歌词」中的「歌词来源」，悬停可查看默认目录，也可填写自选目录。保存 UTF-8 编码的 `艺术家 - 曲名.lrc` 或 `曲名.lrc`，前者优先。中文翻译用同名的 `.zh.lrc`，按时间戳对齐。Windows 文件名中的非法字符替换成下划线。放入文件后点击「重新读取当前歌词」即可生效。
+- **在线来源**　自动模式下本地文件优先，可选在线来源包括 LRCLIB（默认开）、网易云和 QQ 音乐公开接口（均默认关）。QQ 音乐播放时优先查询已启用的 QQ 音乐接口。在线查询可能发送曲名、歌手、专辑、时长或歌曲编号。若未获取歌词，时长修正超过 2 秒时最多重查两次，空结果也会有限退避重试两次。各来源先按原严格时长匹配，曲名和歌手一致时可回退到相差 15 秒以内的最近版本。插件识别纯音乐标记，支持双语歌词并处理请求限流，检索失败时使用纯音乐展示设置。关闭全部三个在线来源后仅检索本地文件。[LRCLIB API](https://lrclib.net/docs)
+- **缓存**　在线歌词明文保存在插件配置目录的 `lyrics-cache` 中，文件名使用哈希值。最多 256 项，超过 30 天不再复用，过期文件可能保留到下次清理或淘汰。点击「重新获取」可以清理本曲缓存并重新检索。全库清理在「全局同步与缓存」中，确认后执行。两者都保留本地 LRC、指定版本和偏移。可选择 Windows 字体，也可将单个不超过 30 MiB 的 TTF / OTF 放入插件配置目录的 `fonts/` 顶层，在「文字与星光 → 排版」刷新后选择带 `[本地]` 前缀的字体。位图按需生成，纹理缓存上限为 32 项、32 MiB，普通换曲与卸载时释放，飞散结束后解除对应纹理的占用。
+- **音乐与歌词 → 无同步歌词时**　支持 `{title}`、`{artist}`、`{album}`。首次识别后显示标题，默认每 32 秒或累计移动 75 米重现一次。「标题重现」可调整触发条件。默认仅显示曲名。「仅图案」和「曲名与图案」复用世界空间的生成、动效与碰撞设置。图案默认每 4.5 秒生成一次，尺寸为当前字号的 1.5 倍，可跟随字幕粒子、随机或指定内置形状，也可选择 `particles/` 中的 PNG。
+
+### 移动速度自适应
+
+新配置默认按移动速度调整位置。站定时沿用原来的基准距离和随机范围。步行时新歌词靠近，跑步或骑乘时会放远。前方扇形随速度提高向行进方向收拢，镜头前方和角色前方保留各自的朝向。飞行时根据升降速度调整高度，地面跳跃不会把新歌词抛高。每句只在生成时预测一次，急停或转弯不会拖动已出现的字。
+
+有下一时间戳时，按本句剩余时间和播放器倍速估算行进距离。例如以 8 米/秒直行、离下一句还有 3 秒，目标落点约在前方 24 米。为兼顾短句和长间奏，预测时长限制在 0.9～3.8 秒，预测距离限制在基准距离的 0.5～2.5 倍及 3～35 米内。扇形保留少量随机浮动。预览、末句和纯音乐没有下一时间戳，按速度和基准距离估算。中途变速、急转或偏离路线时不保证在句末穿过。
+
+路侧广告牌会把前方的牌子放远，保留两侧交替和身后落点。弹性跟随、定点舞台、360° 周围随机、周身环绕漂浮、冻结和 GPose 沿用原布局。
+
+### 智能构图与歌词避让
+
+在 `/wl → 世界空间 → 显示规则` 中可开关「智能构图与歌词避让」。新配置默认关闭，升级时保留已保存的选择。镜头前方、角色前方和前方扇形模式会在新句首次显示前，按原文、译文的实际字面范围和镜头透视选择落点。优先让整句入镜，尽量绕开角色和已有歌词。长句需要缩小时只限制这一张字牌的宽度，保留你的字号设置。
+
+站定时可向两侧或上方错开。开启移动速度自适应跑图时，字面只会在保留预计穿越点的范围内左右调整。路侧广告牌、360° 周围随机和周身环绕漂浮保留原始位置和朝向，只尝试适配尺寸。转动镜头或稍后补入译文不会重新排位置。弹性跟随继续使用原有跟随机制。
+
+换句后，旧句在 0.75 秒内逐渐降到原来约 48% 的不透明度。与当前句重叠时会进一步淡化，最低约 10%。再次错开后恢复到普通旧句的亮度。原有停留和退场时间不变。角色和坐骑使用估算范围，镜头很近、转向或画面拥挤时仍可能有遮挡。定点舞台、冻结和 GPose 保留原有布局和亮度。
 
 ### 立体字幕与碰撞
 
@@ -29,7 +61,7 @@ WorldLyrics places synchronized lyrics along your path in Final Fantasy XIV. Eac
 
 「风格预设」提供海盐奶霜狼（默认）、葡萄气泡狼、蓝莓苏打狼、奶油橙子狼、蜜桃气泡狼、薄荷松石狼和彩虹糖霜狼。预设包含字体、双语排版、字面材质、装饰、字号、立体厚度、动效与粒子。调好后可命名保存、覆盖或删除自定义预设。「导出分享码到剪贴板」复制完整风格，「从剪贴板导入」校验并应用。分享码仅记录字体名称，另一台电脑使用本地字体时需将对应文件放入其 `fonts/` 目录。缺少字体时回退到默认字体。
 
-「字体与双语排版」可调粗体、斜体、字距和行距。独立译文字体、颜色、透明度和字号比例作用于同步翻译，默认字号为原文的 72%。GPose 自由多行统一使用主行排版。全局字幕不透明度与「调整字幕」中的单句不透明度相乘，重置单句微调恢复 100%。可选远景淡化从镜头距离 25 米逐渐生效，75 米起保留手动设置的 35%。双色渐变和彩虹渐变共用角度。彩虹沿字面依次经过红、橙、黄、绿、青、蓝、紫。「色彩、渐变、描边与阴影」和「3D 厚度与极简装饰」中的静态效果随字面缓存，支持上下细线、左侧标尺和柔边底条。
+「文字与星光 → 排版」可调粗体、斜体、字距和行距。独立译文字体、颜色、透明度和字号比例作用于同步翻译，默认字号为原文的 72%。GPose 自由多行统一使用主行排版。全局字幕不透明度与「调整字幕」中的单句不透明度相乘，重置单句微调恢复 100%。可选远景淡化从镜头距离 25 米逐渐生效，75 米起保留手动设置的 35%。双色渐变和彩虹渐变共用角度。彩虹沿字面依次经过红、橙、黄、绿、青、蓝、紫。「色彩、渐变、描边与阴影」和「3D 厚度与极简装饰」中的静态效果随字面缓存，支持上下细线、左侧标尺和柔边底条。
 
 「出入场动效」默认柔和淡入淡出。「轻浮升起」从下方 0.32 米入场，退场时略微上浮。「缩放淡入」从 90% 放大到原始尺寸，入场时字边短暂提亮。「流光擦入」跟随本句播放进度逐渐显现，时长为句长的 72%，最短为淡入时长，最长 3.2 秒。预览与氛围标题使用淡入时长。擦入和扫光共用左→右、中心向外或右→左的方向设置，光前缘随字面弯曲，退场时整句淡出。冻结及摆拍时直接显示完整牌面。「当前句柔和扫光」默认开启，跟随播放器在本句与下一时间戳之间按所选方向扫过字面，末句和预览采用「停留」时长。氛围标题和摆拍文字没有进度扫光。
 
@@ -37,7 +69,9 @@ WorldLyrics places synchronized lyrics along your path in Final Fantasy XIV. Eac
 
 过场动画和 NPC 对话期间默认隐藏，战斗中默认显示。GPose 沿用摆拍页的显示开关。
 
-「世界空间」中的「自动避让游戏菜单窗口」默认开启。背包、任务搜索器、地图等窗口覆盖字幕时，只裁掉重叠部分，文字和光尘一起被挡住。
+在「世界空间 → 显示规则」中选择「保留歌词」或「一并隐藏」。新配置默认保留歌词，升级时沿用已保存的选择。普通场景下隐藏游戏界面后，歌词、译文及动效继续跟随音乐，无需冻结。设置窗口、悬浮板、控制条和世界图片会暂时隐藏。副本、过场和战斗中的隐藏设置依然生效，手动冻结和 GPose 的冻结状态保持不变。
+
+新配置默认避让游戏菜单窗口。背包、任务搜索器、地图等窗口覆盖字幕时，只裁掉重叠部分，文字和光尘一起被挡住。
 
 **路侧广告牌（沿路两侧）**左右交替，轮流出现在前方、身侧和镜头可见的斜后方。镜头看不到斜后方时，依次尝试身侧和前方。默认字号下牌中心离道路中线约 3.0～4.2 米，调大字号时会略向外移。字牌长边与道路成 24°～32°，正面朝向路内和来路。同侧字牌沿路错开。走过后字牌留在原地，主动走向牌面仍可触发碰撞。停步后沿最后的行进方向继续排布，尚未移动时使用镜头朝向。旧「沿路铺字」和「身后拖尾」配置均使用此模式。
 
@@ -53,9 +87,15 @@ WorldLyrics places synchronized lyrics along your path in Final Fantasy XIV. Eac
 
 在「3D 厚度与极简装饰」调节单牌弧面弯曲度，零为平面。碰撞可选关闭、光尘破碎、字块撞飞、水波涟漪或流星坠落。字块撞飞按字幕宽高比每行横向切成 10～14 块（双语 20～28 块）。单行保留完整字高，有译文时按实际行间位置分开撞飞。接触点迸出 20 颗微光，附近的字块先随跑动方向翻飞，两侧在 0.10 秒内依次震开、下落并淡出。支持冻结和场景码回放。水波从接触点扩散并在约 1.8 秒后平复。可调碰撞水波的强度、速度与频率。自定义出入场提供空间位移、缩放、旋转、缓动和入场闪光。呼吸幅度及速度倍率默认为 1。当前句扫光可设独立颜色、半宽、亮度和三个方向。
 
-开启「启用字幕星光粒子」可调每句数量（默认 20，范围 0–80）、颜色、尺寸、速度、漂浮方向与形状。内置几何形状包括爪印、音符、泡泡和雪花。光尘破碎沿用碰撞时的粒子配色、尺寸、形状或贴图。将透明 PNG 放入插件**配置目录**下的 `particles/` 顶层，选择「本地自定义 PNG」，再点「刷新本地粒子」。每张上限 128×128 像素、1 MiB，最多加载 32 张。缺失或无效贴图回退到圆形光点。风格码 `WL2:` 保存视觉参数和贴图文件名，支持导入旧 `WL1:`。
+在「文字与星光 → 粒子」中点击图标选择形状，首个图标关闭粒子。可调每句数量（默认 20，范围 1–80）、颜色、尺寸、速度、漂浮方向与形状。内置几何形状包括爪印、音符、泡泡和雪花。光尘破碎沿用碰撞时的粒子配色、尺寸、形状或贴图。将透明 PNG 放入插件**配置目录**下的 `particles/` 顶层，点击加号，再点「刷新本地粒子」。每张上限 128×128 像素、1 MiB，最多加载 32 张。缺失或无效贴图回退到圆形光点。风格码 `WL2:` 保存视觉参数和贴图文件名，支持导入旧 `WL1:`。
 
 「导出摆拍快照到剪贴板」记录当前未碎裂的字幕牌。`WLP1:` 保存文本、译文、锚点基准距离、相对位置与朝向、尺寸限制和每句微调。快照上限 32 KiB，最多 16 张牌，每条原文及译文各限 2048 个 UTF-16 码元。导入成功后在选定锚点还原并冻结，失败时保留当前场景。
+
+### 世界图片
+
+点击「管理图库」选择本地文件夹。是否读取子文件夹由你决定。每页最多显示 12 张缩略图，可按文件名搜索。选中后点击「投放所选图片」，也可以在「播放节奏」选择手动、顺序或随机。搜索只过滤选图界面，不影响自动轮播。
+
+「空间布局」设置放置位置、自动隐藏和实验性深度遮挡。「外观与动效」设置边框、清晰度与出入场效果。旧配置中不同的淡入淡出时长会分开显示，点击「统一淡入淡出」会让淡出使用当前淡入时长。
 
 ### 快捷命令
 
@@ -79,6 +119,7 @@ WorldLyrics places synchronized lyrics along your path in Final Fantasy XIV. Eac
 
 - [ ] 依次选择七套预设，核对字色、微光、厚度和粒子。保存名为 `My Glow` 的预设，修改后覆盖，用 `/wlyrics preset my glow` 调回，重载插件核对保存值，再删除。
 - [ ] 分别预览三种内置动效，在入场、退场或光尘逸散中途用 `/wl freeze` 定格并转动镜头。等待数秒，确认呼吸、缩放、光尘和透明度定格，解冻后连续推进。
+- [ ] 开启世界图片、悬浮板及控制条，打开设置窗口。选择「保留歌词」并隐藏游戏界面，确认双语歌词持续换句、扫光和切歌，其余内容隐藏。恢复界面后检查窗口与悬浮板。关闭该选项后复查手动冻结和 GPose。
 - [ ] 播放含长短句和末句的本地 LRC，在句中暂停、继续、拖动并切换扫光。用背包遮住半句、从背面与近镜观察。检查旧句、摆拍字幕和纯音乐标题上没有扫光。
 - [ ] 把「最多共存条数」设为 2，在冻结的 GPose 分别试七种阵型。粘贴 17 个非空行并夹入空行，检查拆行阵型将全部原文合并为 16 块，独立调整和重置其中一行。解冻后恢复 2 条。
 - [ ] 交替用两个命令前缀开关窗口、启停、预览、清空。分别以已冻结和已解冻状态进入 GPose，在里面手动切换，退出后核对原来的状态。
@@ -87,9 +128,12 @@ WorldLyrics places synchronized lyrics along your path in Final Fantasy XIV. Eac
 - [ ] 在字幕前打开背包、地图和任务搜索器，拖动并叠放窗口，再关闭。检查字面、粒子只在未遮挡区域显示，小地图和技能栏不产生额外的裁剪空洞。
 - [ ] 分别直穿、斜穿和绕过字幕。穿过时看整句轻推、光尘分流，绕过时按时淡出。关闭逸散再直穿，拉近镜头检查近平面渐隐。
 - [ ] 选择路侧广告牌，边跑边预览长句，再转弯、停步。检查前方、身侧和可见的斜后方均有落点，两侧交替，同侧前后错开，停步后保持最后的行进方向。
+- [ ] 钉在世界坐标，选择前方扇形，依次站定、走路、跑步、骑乘、斜向飞行和急停。比较开关自适应前后的新句落点，确认旧句保持原位，地面跳跃不带动高度。用带时间戳的歌曲匀速直行，检查句尾附近的碰撞效果。
+- [ ] 站定播放双语长句并转动镜头，检查新句避让、旧句变淡、已显示的字牌保持原位。比较开关智能构图后新句的位置和大小。切换到 GPose，确认摆拍不受影响。
 - [ ] 拉近镜头预览广告牌，沿中线穿过两侧字牌，再主动走向一块牌面。检查中间留有通道，碰到字牌时按所选效果响应。
 - [ ] 带着可见字幕进入 GPose，等待超过停留时间并切歌。生成两条摆拍字幕，其中一条输入多行。选一条调整和重置，检查另一条保持原位。退出后检查原句平滑淡出、自动歌词接续。
 - [ ] 播放带时间戳的歌曲并向前跑，查看新旧歌词共存、描边和粒子。暂停、继续、前后拖动进度条并调整偏移。
+- [ ] 开启两个在线来源，核对原文先出现、译文补入时位置和扫光连续。指定另一版本，微调本曲偏移，切歌再切回并重载，确认选择保留。关闭指定来源检查回退，再恢复自动匹配。清理本曲缓存后检查其他歌曲与本地文件。
 - [ ] 添加本地原文及翻译，重新读取，确认状态显示「本地 LRC」，翻译可切换。
 - [ ] 播放纯音乐，检查首次标题、定时或移动重现。切歌、切地图后确认没有上一首或上个地图的残影。
 - [ ] 在「音乐与歌词」清理缓存，核对结果提示和本地 LRC，再重新读取当前歌词。勾选「副本内隐藏」，检查普通副本与 GPose 显示。
@@ -109,8 +153,12 @@ Use 64-bit Windows with XIVLauncherCN and Dalamud **15.0.4.2 / API 15**. Buildin
 - Enable **SMTC / system media controls** under General → System in the NetEase Cloud Music desktop client and switch tracks once. Check the detected track and time in settings. QQ Music, Spotify and browsers work when they publish the current Windows media session.
 - SMTC events update the track, playback state and timeline. LastUpdatedTime and a monotonic clock interpolate sparse reports at the player's playback rate. Adjust synchronization by up to 5000 ms in either direction. Positive values show lines earlier.
 - Place UTF-8 `Artist - Title.lrc` or `Title.lrc` in the local folder shown in settings. Replace invalid Windows filename characters with underscores. An optional matching `.zh.lrc` supplies translations at the same timestamps. Use the reload button after editing files.
-- Local LRC files take priority. Online sources include LRCLIB (on by default) and the optional NetEase and QQ Music public APIs (both off by default). When QQ Music is the player, its API is queried first if enabled. Online providers receive the song metadata needed for lookup. Successful matches are cached for 30 days, up to 256 entries. Use the clear-cache button in the music and lyrics tab to remove cached results. Local LRC files and the current lyrics stay available. Switch all three providers off for local-only use.
-- With instrumental or missing timed lyrics, the title card accepts `{title}`, `{artist}` and `{album}`. By default it reappears after 32 seconds or 75 m of accumulated travel. The instrumental tab offers titles, pattern cards, or both. Cards use the lyric placement and collision settings. The default interval is 4.5 seconds and the default scale is 1.5×.
+- Once music is playing, WorldLyrics keeps following that player across pauses and track changes. Click the song title to remember a specific app across restarts. Choose 恢复自动跟随 to release it. Two browser tabs can be distinguished only when Windows exposes separate sessions. Media explicitly marked as video or image is excluded. Unlabelled or mislabelled videos can still be mistaken for songs.
+- The player menu reads other session titles locally. The gallery shows thumbnails of the selected folder. Other plugins in the same client can request lyrics and access current song information, captions, style, configuration folder and gallery path through IPC. Turning off world lyrics alone does not stop requests from the board or other plugins.
+- Under 音乐与歌词, 切换版本 shows timed previews from enabled providers. Select a version to pin its provider and recording ID. Restore automatic matching to remove the pin. The per-song adjustment adds to the global offset. Both the pin and adjustment follow title, artist and album across players. Clearing one song's cache keeps the pin, adjustment and local files.
+- With 双语歌词 enabled, automatic lookup displays online lyrics first, then supplements them with matching translations from other enabled providers without changing timestamps. A pinned version or a local match keeps its own lyrics. A disabled or unavailable pin falls back to automatic matching without forgetting the selection.
+- In automatic mode local LRC files take priority. Online sources include LRCLIB (on by default) and the optional NetEase and QQ Music public APIs (both off by default). When QQ Music is the player, its API is queried first if enabled. Queries may include the title, artist, album, duration or recording ID. The cache holds up to 256 plain-text entries. Entries expire after 30 days but may stay on disk until removed. Use the clear-cache button in the music and lyrics tab to remove cached results. Local LRC files and the current lyrics stay available. Switch all three providers off for local-only use.
+- With instrumental or missing timed lyrics, the title card accepts `{title}`, `{artist}` and `{album}`. By default it reappears after 32 seconds or 75 m of accumulated travel. Under 音乐与歌词, 无同步歌词时 offers titles, pattern cards, both, or neither. Cards use the lyric placement and collision settings. The default interval is 4.5 seconds and the default scale is 1.5×.
 
 ### 3D effects and Group Pose
 
@@ -134,7 +182,7 @@ Export a `WLP1:` portrait snapshot to capture up to 16 intact cards, including t
 
 Both `/wl` and `/wlyrics` toggle the settings window without arguments. Add `toggle` to enable or disable and save, `freeze` to freeze or thaw, `clear` to clear the scene, or `preview` for a test lyric. Use `preset <name>` with a built-in Chinese name or a custom name, including spaces. Matching ignores case. A freeze command during automatic GPose freeze overrides it for that session. Leaving restores the previous manual state.
 
-Outside Group Pose, manually frozen subtitles remain visible when hiding the HUD for a screenshot.
+Outside Group Pose, manually frozen subtitles remain visible when hiding the HUD for a screenshot. To keep live lyrics and translations in sync, choose 保留歌词 under 世界空间 → 显示规则 (on by default for new configurations). Hiding the HUD then hides the settings, board, control bar and gallery. Scene filters, manual freeze and Group Pose settings still apply.
 
 
 - [ ] Cross a lyric in Off, Shatter and Water Ripple. Freeze on a crest or mid-burst, orbit behind the plane, approach the lens, cover half the text with a menu and thaw. Check masking and that the ripple leaves the line alive.
@@ -159,7 +207,7 @@ dotnet run --project tools/VisualTests/VisualTests.csproj -c Release
 dotnet build -c Release -warnaserror "-p:DalamudLibPath=D:\build\Dalamud-15.0.4.2"
 ```
 
-默认引用路径为 ` %APPDATA%\XIVLauncherCN\addon\Hooks\15.0.4.2 `。命令行属性或同名环境变量 `DalamudLibPath` 可覆盖该路径，也支持 `DALAMUD_HOME`。发布包位于 `bin/Release/net10.0-windows/WorldLyrics/latest.zip`。手动安装包为 `dist/WorldLyrics-v0.3.0.zip`，兼容文件名 `dist/WorldLyrics-v0.1.0.zip` 与 `dist/WorldLyrics-v0.2.0.zip` 使用相同内容，将其中 `WorldLyrics/` 整个文件夹解压至自选位置，再在本地开发插件设置中选择其中的 DLL。
+默认引用路径为 ` %APPDATA%\XIVLauncherCN\addon\Hooks\15.0.4.2 `。命令行属性或同名环境变量 `DalamudLibPath` 可覆盖该路径，也支持 `DALAMUD_HOME`。发布包位于 `bin/Release/net10.0-windows/WorldLyrics/latest.zip`。手动安装包为 `dist/WorldLyrics-v0.3.6.zip`，兼容文件名 `dist/WorldLyrics-v0.1.0.zip` 与 `dist/WorldLyrics-v0.2.0.zip` 使用相同内容，将其中 `WorldLyrics/` 整个文件夹解压至自选位置，再在本地开发插件设置中选择其中的 DLL。
 
 The build uses the local CN libraries as references and embeds the MIT-licensed C#/WinRT projection runtime directly into `WorldLyrics.dll` (avoiding global `ComWrappers` registration conflicts across plugin reloads or other plugins). The Release ZIP includes the plugin, its manifest, and license notices. The Windows SDK, the game, Dalamud, music, lyrics and fonts are supplied separately by the host or selected providers.
 

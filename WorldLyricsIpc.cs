@@ -137,13 +137,14 @@ internal sealed class WorldLyricsIpc : IDisposable
             }
 
             var currentCaption = Volatile.Read(ref captionState);
-            if (currentCaption.OffsetMs != config.OffsetMs ||
+            int offset = config.OffsetFor(currentCaption.Track);
+            if (currentCaption.OffsetMs != offset ||
                 currentCaption.Hold != config.Hold ||
                 currentCaption.Translation != config.Translation)
             {
                 Volatile.Write(ref captionState, currentCaption with
                 {
-                    OffsetMs = config.OffsetMs,
+                    OffsetMs = offset,
                     Hold = config.Hold,
                     Translation = config.Translation,
                 });
@@ -156,13 +157,14 @@ internal sealed class WorldLyricsIpc : IDisposable
         lock (publishGate)
         {
             var current = Volatile.Read(ref captionState);
+            int offset = config.OffsetFor(track);
             if (current.Track == track &&
                 ReferenceEquals(current.Sheet, sheet) &&
-                current.OffsetMs == config.OffsetMs &&
+                current.OffsetMs == offset &&
                 current.Hold == config.Hold &&
                 current.Translation == config.Translation)
                 return;
-            Volatile.Write(ref captionState, new(track, sheet, config.OffsetMs, config.Hold, config.Translation));
+            Volatile.Write(ref captionState, new(track, sheet, offset, config.Hold, config.Translation));
         }
     }
 

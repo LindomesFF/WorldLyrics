@@ -9,10 +9,20 @@ using static WorldLyrics.Rendering.LocalFiles;
 
 namespace WorldLyrics.Lyrics;
 
-internal sealed record Sources(string Directory, bool Lrclib, bool NetEase, bool QqMusic = false);
+internal sealed record Sources(string Directory, bool Lrclib, bool NetEase, bool QqMusic = false,
+    bool PreferBilingual = false)
+{
+    internal static Sources From(Configuration c) => new(c.LrcDirectory, c.UseLrclib, c.UseNetEase,
+        c.UseQqMusic, c.Translation && c.PreferBilingual);
+
+    internal bool Enabled(string provider) => provider switch
+    {
+        "LRCLIB" => Lrclib, "网易云" => NetEase, "QQ 音乐" => QqMusic, "本地 LRC" => true, _ => false,
+    };
+}
 internal sealed record Stored(string Original, string? Translation, bool Instrumental);
 
-internal sealed class LyricLibrary : IDisposable
+internal sealed partial class LyricLibrary : IDisposable
 {
     private const int Limit = 1024 * 1024;
     private readonly HttpClient http;
@@ -30,60 +40,7 @@ internal sealed class LyricLibrary : IDisposable
         cache = Path.Combine(root, "lyrics-cache");
         http = new(handler ?? new HttpClientHandler { UseCookies = false, AllowAutoRedirect = false })
             { Timeout = TimeSpan.FromSeconds(10), MaxResponseContentBufferSize = Limit };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("WorldLyrics/0.1 (Dalamud)");
-    }
-
-    public async Task<Sheet> Find(Track track, double duration, Sources sources, CancellationToken token)
-    {
-        long generation = Volatile.Read(ref cacheGeneration);
-        try
-        {
-            var local = await Local(track, sources.Directory, token).ConfigureAwait(false);
-            if (local != null) return local;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
-
-        string[] providers = IsQqMusicApp(track.App)
-            ? ["QQ 音乐", "LRCLIB", "网易云"]
-            : ["LRCLIB", "网易云", "QQ 音乐"];
-        foreach (string provider in providers)
-        {
-            bool enabled = provider switch
-            {
-                "LRCLIB" => sources.Lrclib,
-                "网易云" => sources.NetEase,
-                _ => sources.QqMusic,
-            };
-            if (!enabled) continue;
-            try
-            {
-                var key = JsonSerializer.Serialize(new { track.Title, track.Artist, track.Album, Seconds = Math.Round(duration), provider });
-                string file = Path.Combine(cache, Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key))) + ".json");
-                Stored? stored = await Cached(file, token).ConfigureAwait(false);
-                bool fromCache = stored != null;
-                if (stored == null)
-                {
-                    stored = provider switch
-                    {
-                        "LRCLIB" => await FromLrclib(track, duration, token).ConfigureAwait(false),
-                        "网易云" => await FromNetEase(track, duration, token).ConfigureAwait(false),
-                        _ => await FromQqMusic(track, duration, token).ConfigureAwait(false),
-                    };
-                }
-                if (stored == null) continue;
-                string label = provider + (fromCache ? " · 缓存" : "");
-                var sheet = stored.Instrumental
-                    ? new Sheet(label, [], true)
-                    : Lrc.Parse(label, stored.Original, stored.Translation, token);
-                if (sheet.Lines.Length == 0 && !sheet.Instrumental) continue;
-                if (!fromCache) Store(file, stored, generation, token);
-                return sheet;
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-            catch (Exception e) when (e is HttpRequestException or OperationCanceledException or IOException or JsonException
-                                          or UnauthorizedAccessException or InvalidOperationException or FormatException) { }
-        }
-        return new("未找到同步歌词", []);
+        http.DefaultRequestHeaders.UserAgent.ParseAdd($"WorldLyrics/{typeof(LyricLibrary).Assembly.GetName().Version?.ToString(3)} (https://github.com/LindomesFF/WorldLyrics)");
     }
 
     private async Task<Sheet?> Local(Track track, string directory, CancellationToken token)
@@ -217,7 +174,9 @@ internal sealed class LyricLibrary : IDisposable
         }
     }
 
-    public int ClearCache()
+    public int ClearCache() => ClearFiles(null);
+
+    private int ClearFiles(Func<string, bool>? include)
     {
         lock (cacheLock)
         {
@@ -229,7 +188,7 @@ internal sealed class LyricLibrary : IDisposable
                 using var chain = new DirectoryChain(cache);
                 foreach (var file in new DirectoryInfo(cache).EnumerateFiles("*", SearchOption.TopDirectoryOnly))
                 {
-                    if (!IsCacheFile(file.Name, includeTemp: true)) continue;
+                    if (!IsCacheFile(file.Name, includeTemp: true) || include != null && !include(file.Name)) continue;
                     if ((file.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0) continue;
                     file.Delete();
                     count++;
@@ -464,7 +423,12 @@ internal sealed class LyricLibrary : IDisposable
     }
 
     internal static Stored? SelectLrclib(JsonElement songs, Track track, double duration,
-                                          string? queryArtist = null, bool allowBase = false)
+                                          string? queryArtist = null, bool allowBase = false) =>
+        RankLrclib(songs, track, duration, queryArtist, allowBase)
+            .Select(LrclibEntry).FirstOrDefault(hit => hit != null);
+
+    private static IEnumerable<JsonElement> RankLrclib(JsonElement songs, Track track, double duration,
+        string? queryArtist, bool allowBase)
     {
         string artist = queryArtist ?? track.Artist;
         bool hasArtist = !string.IsNullOrWhiteSpace(artist);
@@ -488,7 +452,7 @@ internal sealed class LyricLibrary : IDisposable
             .ThenByDescending(c => c.Equivalent)
             .ThenByDescending(c => c.ExactArtist)
             .ThenByDescending(c => Match(Text(c.Song, "albumName"), track.Album));
-        return candidates.Select(c => LrclibEntry(c.Song)).FirstOrDefault(hit => hit != null);
+        return candidates.Select(c => c.Song);
     }
 
     private static double DurationDelta(JsonElement song, double duration, double unitsPerSecond, string field = "duration")
@@ -509,25 +473,30 @@ internal sealed class LyricLibrary : IDisposable
     private static bool HasUsableLyrics(Stored stored, CancellationToken token) =>
         stored.Instrumental || Lrc.Parse("", stored.Original, null, token) is { Lines.Length: > 0 } or { Instrumental: true };
 
-    private async Task<Stored?> FromNetEase(Track track, double duration, CancellationToken token)
+    private async Task<long[]> SearchNetEase(Track track, double duration, CancellationToken token)
     {
         var names = new ArtistNames(track.Artist);
         foreach (var (title, artist) in Searches(track, names, lrclib: false))
         {
             string query = Uri.EscapeDataString((title + " " + artist).Trim());
             using var search = await Fetch($"https://music.163.com/api/search/get/web?type=1&limit={NetEaseLimit}&s=" + query, token).ConfigureAwait(false);
-            if (search?.RootElement.ValueKind != JsonValueKind.Object) return null;
+            if (search?.RootElement.ValueKind != JsonValueKind.Object) return [];
             if (!search.RootElement.TryGetProperty("result", out var result) ||
                 result.ValueKind != JsonValueKind.Object || !result.TryGetProperty("songs", out var songs) ||
                 songs.ValueKind != JsonValueKind.Array) continue;
             var ids = NetEaseCandidates(songs, track, duration, names).Distinct().ToArray();
             if (ids.Length == 0) continue;
-            foreach (long id in ids)
-            {
-                var fetched = await FetchNetEaseLyric(id, token).ConfigureAwait(false);
-                if (fetched != null && HasUsableLyrics(fetched, token)) return fetched;
-            }
-            break;
+            return ids;
+        }
+        return [];
+    }
+
+    private async Task<Stored?> FromNetEase(Track track, double duration, CancellationToken token)
+    {
+        foreach (var id in await SearchNetEase(track, duration, token).ConfigureAwait(false))
+        {
+            var fetched = await FetchNetEaseLyric(id, token).ConfigureAwait(false);
+            if (fetched != null && HasUsableLyrics(fetched, token)) return fetched;
         }
         return null;
     }
@@ -601,7 +570,7 @@ internal sealed class LyricLibrary : IDisposable
 
     private const string QqMusicReferer = "https://y.qq.com/";
 
-    private async Task<Stored?> FromQqMusic(Track track, double duration, CancellationToken token)
+    private async Task<string[]> SearchQqMusic(Track track, double duration, CancellationToken token)
     {
         var names = new ArtistNames(track.Artist);
         foreach (var (title, artist) in Searches(track, names, lrclib: false))
@@ -616,7 +585,7 @@ internal sealed class LyricLibrary : IDisposable
                 },
             });
             using var search = await Fetch("https://u.y.qq.com/cgi-bin/musicu.fcg", token, payload, QqMusicReferer).ConfigureAwait(false);
-            if (search?.RootElement.ValueKind != JsonValueKind.Object) return null;
+            if (search?.RootElement.ValueKind != JsonValueKind.Object) return [];
             if (!search.RootElement.TryGetProperty("req", out var req) || req.ValueKind != JsonValueKind.Object ||
                 !req.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object ||
                 !data.TryGetProperty("body", out var body) || body.ValueKind != JsonValueKind.Object ||
@@ -624,12 +593,17 @@ internal sealed class LyricLibrary : IDisposable
                 !songObj.TryGetProperty("list", out var songs) || songs.ValueKind != JsonValueKind.Array) continue;
             var mids = QqMusicCandidates(songs, track, duration, names).Distinct(StringComparer.Ordinal).ToArray();
             if (mids.Length == 0) continue;
-            foreach (string mid in mids)
-            {
-                var fetched = await FetchQqMusicLyric(mid, token).ConfigureAwait(false);
-                if (fetched != null && HasUsableLyrics(fetched, token)) return fetched;
-            }
-            break;
+            return mids;
+        }
+        return [];
+    }
+
+    private async Task<Stored?> FromQqMusic(Track track, double duration, CancellationToken token)
+    {
+        foreach (var mid in await SearchQqMusic(track, duration, token).ConfigureAwait(false))
+        {
+            var fetched = await FetchQqMusicLyric(mid, token).ConfigureAwait(false);
+            if (fetched != null && HasUsableLyrics(fetched, token)) return fetched;
         }
         return null;
     }

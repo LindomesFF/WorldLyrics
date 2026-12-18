@@ -24,6 +24,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly ParticleCatalog particles;
     private readonly ICondition condition;
     private readonly IClientState client;
+    private readonly IGameGui gameGui;
     private readonly IPluginLog log;
     private readonly IChatGui chat;
     private readonly Configuration config;
@@ -48,6 +49,7 @@ public sealed class Plugin : IDalamudPlugin
     private Track? active;
     private Sources sources;
     private bool reload;
+    private LyricVersion? pendingVersion;
     private long lookupTrackGeneration;
     private readonly LookupRecovery recovery = new();
 
@@ -75,13 +77,15 @@ public sealed class Plugin : IDalamudPlugin
     private const string GalleryUsage = "img（别名 gallery）[toggle | next/spawn | clear | refresh]";
 
     public Plugin(IDalamudPluginInterface pi, ICommandManager commands, IObjectTable objects,
-                  ITextureProvider provider, ICondition condition, IClientState client, IPluginLog log, IChatGui chat)
+                  ITextureProvider provider, ICondition condition, IClientState client, IPluginLog log, IChatGui chat,
+                  IGameGui gameGui)
     {
         this.pi = pi;
         this.commands = commands;
         this.objects = objects;
         this.condition = condition;
         this.client = client;
+        this.gameGui = gameGui;
         this.log = log;
         this.chat = chat;
 
@@ -99,7 +103,7 @@ public sealed class Plugin : IDalamudPlugin
         catch (Exception ex)
         {
             configCorruptNeedsBackup = true;
-            log.Warning(ex, "Failed to load or migrate plugin configuration; starting with defaults and preserving the original file until backed up.");
+            log.Warning("Configuration load failed ({ErrorType}). Online lookup is off until configured. Keeping original until backup.", ex.GetType().Name);
             config = new();
             config.Migrate();
             config.UseLrclib = false;
@@ -117,9 +121,9 @@ public sealed class Plugin : IDalamudPlugin
         draws = new(depth);
         scene = new(textures, config, particles);
         gallery = new(config.Gallery, provider, log);
-        ui = new(config, library, scene, fonts, particles, gallery.Ui);
+        media = new(log, config.LockedPlayerApp);
+        ui = new(config, library, scene, fonts, particles, gallery.Ui, new TextureCache(provider, log, fonts), media.Picker);
         sources = ReadSources();
-        media = new(log);
         ipc = new(pi, config, configDirectory, () => media.Current, OnLyricsHeartbeat, onBoardYieldChanged: null);
         if (!configCorruptNeedsBackup && migrated) TrySaveConfig();
 
@@ -223,7 +227,7 @@ public sealed class Plugin : IDalamudPlugin
         if (configCorruptNeedsBackup)
         {
             if (!TryBackupCorruptConfig(pi.ConfigFile.FullName,
-                    ex => log.Warning(ex, "Failed to back up corrupt configuration; refusing to overwrite the original file.")))
+                    ex => log.Warning("Configuration backup failed ({ErrorType}). Original file retained.", ex.GetType().Name)))
             {
                 configDirty = true;
                 nextSaveRetryAt = Environment.TickCount64 + BackupRetryCooldownMs;
@@ -242,7 +246,7 @@ public sealed class Plugin : IDalamudPlugin
         {
             configDirty = true;
             nextSaveRetryAt = Environment.TickCount64 + SaveRetryCooldownMs;
-            log.Warning(ex, "Failed to save plugin configuration.");
+            log.Warning("Configuration save failed ({ErrorType}).", ex.GetType().Name);
             return false;
         }
     }
@@ -392,11 +396,20 @@ public sealed class Plugin : IDalamudPlugin
         return poseFreezeOverride ?? true;
     }
 
-    private Sources ReadSources() => new(config.LrcDirectory, config.UseLrclib, config.UseNetEase, config.UseQqMusic);
+    private Sources ReadSources() => Sources.From(config);
 
     private void RequestReload()
     {
         lock (lookupGate) reload = true;
+    }
+
+    private void ChooseVersion(LyricVersion? choice)
+    {
+        lock (lookupGate)
+        {
+            pendingVersion = choice;
+            reload = true;
+        }
     }
 
     private void CancelLookupLocked()
@@ -415,7 +428,7 @@ public sealed class Plugin : IDalamudPlugin
     private void FinishLookupLocked()
     {
         try { sheet = lookup!.GetAwaiter().GetResult(); }
-        catch (Exception e) { log.Debug(e, "Lyric lookup failed."); sheet = new("歌词源暂不可用", []); }
+        catch (Exception e) { log.Debug("Lyric lookup failed ({ErrorType}).", e.GetType().Name); sheet ??= new("歌词源暂不可用", []); }
         recovery.Finished(sheet, Environment.TickCount64);
         lookup = null;
         lookupStop!.Dispose();
@@ -427,7 +440,18 @@ public sealed class Plugin : IDalamudPlugin
         recovery.Started(duration);
         lookupStop = new();
         var token = lookupStop.Token;
-        lookup = Task.Run(() => library.Find(current, duration, selected, token), token);
+        var preference = config.PreferenceFor(current);
+        var choice = pendingVersion;
+        pendingVersion = null;
+        void PublishOriginal(Sheet interim)
+        {
+            lock (lookupGate)
+            {
+                if (!disposed && !token.IsCancellationRequested && lookupStop?.Token == token && active == current)
+                    sheet = interim;
+            }
+        }
+        lookup = Task.Run(() => library.Find(current, duration, selected, token, preference, PublishOriginal, choice), token);
     }
 
     private (Playback State, Track? Active, Sheet? Sheet, bool LookupRunning, long Generation) TickLyricsLookup(
@@ -465,6 +489,7 @@ public sealed class Plugin : IDalamudPlugin
                 sheet = null;
                 lookupTrackGeneration++;
                 if (desired != null) StartLookupLocked(desired, state.Duration, sources);
+                else pendingVersion = null;
             }
             else if (desired != null && recovery.ShouldRestart(sheet, state.Duration, lookup != null, Environment.TickCount64))
             {
@@ -515,17 +540,19 @@ public sealed class Plugin : IDalamudPlugin
         bool localGallery = config.Gallery.Enabled;
         bool anyLocal = localLyrics || localGallery;
         bool gposeVisible = (localLyrics && config.EnableGPose) || (localGallery && config.Gallery.EnableGPose);
-        bool gposeAllowed = client.IsGPosing && gposeVisible;
+        bool gpose = client.IsGPosing;
+        bool gposeAllowed = gpose && gposeVisible;
         bool cutsceneVisible = (localLyrics && !config.HideInCutscene) || (localGallery && !config.Gallery.HideInCutscene);
         pi.UiBuilder.DisableCutsceneUiHide = anyLocal && (cutsceneVisible || gposeAllowed);
-        pi.UiBuilder.DisableUserUiHide = anyLocal && (client.IsGPosing ? gposeVisible : manualFreeze);
+        pi.UiBuilder.DisableUserUiHide = config.LyricsOnlyWhenUiHidden(gpose) ||
+                                        (anyLocal && (gpose ? gposeVisible : manualFreeze));
     }
 
     private void OnConditionChange(ConditionFlag flag, bool value) => UpdatePoseUi();
 
-    private void ResetScene()
+    private void ResetScene(bool keepMovement = false)
     {
-        scene.Clear();
+        scene.Clear(keepMovement);
         ResetPlaybackCursor();
     }
 
@@ -539,15 +566,16 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     private bool MayDrawDepth(Playback state, Track? currentTrack, Sheet? currentSheet, bool lookupRunning,
-        bool lyricsAllowed, bool freeze, bool gpose, bool inDuty, bool inCutscene, bool inCombat, bool holoBoardYielding)
+        bool lyricsAllowed, bool freeze, bool gpose, bool inDuty, bool inCutscene, bool inCombat,
+        bool suppressBoard, bool lyricsOnly)
     {
-        if (gallery.MayDrawDepth(freeze, gpose, inDuty, inCutscene, inCombat)) return true;
+        if (!lyricsOnly && gallery.MayDrawDepth(freeze, gpose, inDuty, inCutscene, inCombat)) return true;
         if (config.DepthOcclusion && config.Enabled && lyricsAllowed &&
             (scene.Planes.Count != 0 || preview || ui.HasPendingSceneWork ||
              (currentTrack != null && (state.Playing || line >= 0) &&
               (lookupRunning || (currentSheet != null && (currentSheet.Lines.Length != 0 || config.Atmosphere))))))
             return true;
-        if (!holoBoardYielding && config.Board.Enabled && config.Board.DepthOcclusion && lyricsAllowed &&
+        if (!suppressBoard && config.Board.Enabled && config.Board.DepthOcclusion && lyricsAllowed &&
             (freeze || scene.Board.Mode is BoardMode.Stay or BoardMode.Showcase))
             return true;
         return false;
@@ -555,13 +583,17 @@ public sealed class Plugin : IDalamudPlugin
 
     private void Draw()
     {
-        if (wasUiOpen && !ui.Open)
+        // DisableUserUiHide keeps the entire Draw callback alive. Hide controls without closing them.
+        bool gpose = client.IsGPosing;
+        bool lyricsOnly = config.LyricsOnlyWhenUiHidden(gpose) && gameGui.GameUiHidden;
+        bool showSettings = ui.Open && !lyricsOnly;
+        if (wasUiOpen && !showSettings)
             FlushDeferredConfigSave(force: true);
-        wasUiOpen = ui.Open;
+        wasUiOpen = showSettings;
         FlushDeferredConfigSave(force: false);
 
         var state = media.Current;
-        bool gpose = client.IsGPosing;
+        ui.CheckVersionSearch(state.Track, RequestReload);
         bool inDuty = InDuty, inCutscene = InCutscene, inCombat = condition[ConditionFlag.InCombat];
         var player = objects.LocalPlayer;
         var position = player?.Position;
@@ -572,17 +604,20 @@ public sealed class Plugin : IDalamudPlugin
         scene.UpdateStageContext(territoryId, stageFeet);
 
         bool holoBoardYielding = ipc.HoloBoardYielding;
+        bool suppressBoard = holoBoardYielding || lyricsOnly;
 
         bool resetStyle = false;
-        if (ui.Open)
+        if (showSettings)
         {
             var (uiActive, uiSheet, uiLookup) = PeekLookupState();
-            var source = state.Track != uiActive ? "等待读取" : uiLookup ? "检索歌词中" : uiSheet?.Source ?? "等待曲目";
+            var source = state.Track != uiActive ? "等待读取" :
+                uiLookup ? (uiSheet is { Lines.Length: > 0 } ? uiSheet.Source + " · 正在查找译文" : "检索歌词中") :
+                uiSheet?.Source ?? "等待曲目";
             bool translation = config.Translation, atmosphere = config.Atmosphere;
             var display = config.InstrumentalDisplay;
             if (ui.Draw(state, source, state.Track == uiActive ? uiSheet : null, UpdateFreeze(),
                 () => preview = true, RequestReload, () => UpdateFreeze(toggle: true),
-                depth.StatusFor, holoBoardYielding))
+                ChooseVersion, depth.StatusFor, holoBoardYielding))
             {
                 config.Migrate();
                 MarkConfigChanged(immediateSave: false);
@@ -616,7 +651,7 @@ public sealed class Plugin : IDalamudPlugin
             else if (resumed) ResetPlaybackCursor();
             else
             {
-                ResetScene();
+                ResetScene(keepMovement: true);
                 textures.Clear();
             }
         }
@@ -629,21 +664,22 @@ public sealed class Plugin : IDalamudPlugin
         bool lyricsAllowed = LocalLyricsOrBoardEnabled(holoBoardYielding) && available &&
                              config.AllowsScene(gpose, inDuty, inCutscene, inCombat);
         CameraFrame? rawCamera = available ? LocalMemory.ReadCamera() : null;
-        if (lyricsAllowed && rawCamera != null && !holoBoardYielding && config.Board.Enabled && config.Board.ShowBar)
+        if (lyricsAllowed && rawCamera != null && !suppressBoard && config.Board.Enabled && config.Board.ShowBar)
             ui.DrawBoardBar();
 
         bool depthRequested = config.AnyDepthOcclusion;
         var preparedCamera = depth.PrepareFrame(depthRequested, available, rawCamera,
             depthRequested && MayDrawDepth(state, current, currentSheet, lookupRunning, lyricsAllowed, freeze,
-                gpose, inDuty, inCutscene, inCombat, holoBoardYielding));
+                gpose, inDuty, inCutscene, inCombat, suppressBoard, lyricsOnly));
 
         try
         {
             Vector3 pos = available ? player!.Position : default;
             float yaw = available ? player!.Rotation : 0;
 
-            gallery.Update(territoryId, stageFeet, available, freeze, gpose, inDuty, inCutscene, inCombat,
-                preparedCamera, pos, yaw, ui.Open);
+            if (!lyricsOnly)
+                gallery.Update(territoryId, stageFeet, available, freeze, gpose, inDuty, inCutscene, inCombat,
+                    preparedCamera, pos, yaw, ui.Open);
 
             string? portrait = ui.TakePortrait();
             var sceneAction = ui.RequestedSceneAction;
@@ -655,7 +691,7 @@ public sealed class Plugin : IDalamudPlugin
                 if (!freeze && !lyricsAllowed && visible) ResetScene();
                 if (!freeze && !lyricsAllowed) visible = false;
                 preview = false;
-                if (preparedCamera is { } galleryCam)
+                if (!lyricsOnly && preparedCamera is { } galleryCam)
                 {
                     gallery.SubmitDraw(galleryCam, draws);
                     draws.Draw();
@@ -672,7 +708,8 @@ public sealed class Plugin : IDalamudPlugin
                 ResetScene();
 
             visible = true;
-            scene.TrackMovement(pos, camera);
+            scene.TrackMovement(pos, camera, inFlight: condition[ConditionFlag.InFlight], gpose: gpose,
+                mounted: condition[ConditionFlag.Mounted]);
 
             if (!config.Enabled && (portrait != null || sceneAction != SettingsUi.SceneAction.None))
                 ui.PoseStatus = "请先启用世界空间飘字。";
@@ -729,8 +766,8 @@ public sealed class Plugin : IDalamudPlugin
                 if (config.Enabled) scene.Spawn("星光落在前路  ·  星の道  ·  Starlight", pos, yaw, camera, false, config.Hold);
                 preview = false;
             }
-            double trackPos = state.Position + config.OffsetMs / 1000d;
-            if (!holoBoardYielding)
+            double trackPos = state.Position + config.OffsetFor(current) / 1000d;
+            if (!suppressBoard)
                 scene.UpdateBoard(pos, yaw, camera, current, currentSheet, trackPos, state.Playing);
 
             if (!freeze)
@@ -746,7 +783,7 @@ public sealed class Plugin : IDalamudPlugin
                 {
                     if (revision != state.Revision)
                     {
-                        if (revision >= 0) scene.Clear();
+                        if (revision >= 0) scene.Clear(keepMovement: true);
                         revision = state.Revision;
                         line = -2;
                         lastTitle = lastPattern = null;
@@ -758,12 +795,16 @@ public sealed class Plugin : IDalamudPlugin
                         if (index != line && index >= 0 && currentSheet.Lines[index] is { Original.Length: > 0 } lyric)
                         {
                             string? translation = config.Translation && lyric.Translation.Length > 0 ? lyric.Translation : null;
-                            double duration = index + 1 < currentSheet.Lines.Length
-                                ? (currentSheet.Lines[index + 1].Ms - lyric.Ms) / 1000d : config.Hold;
-                            scene.Spawn(lyric.Original, pos, yaw, camera, false, duration, synced: true, translation: translation);
+                            var (duration, remaining) = currentSheet.Timing(index, trackPos, state.Rate, config.Hold);
+                            scene.Spawn(lyric.Original, pos, yaw, camera, false, duration, synced: true,
+                                translation: translation, remainingSeconds: state.Playing ? remaining : null);
                         }
                         line = index;
-                        if (index >= 0) scene.UpdateLyric(trackPos - currentSheet.Lines[index].Ms / 1000d, resumed);
+                        if (index >= 0)
+                        {
+                            var row = currentSheet.Lines[index];
+                            scene.UpdateLyric(trackPos - row.Ms / 1000d, resumed, config.Translation ? row.Translation : null);
+                        }
                     }
                     else if (state.Playing && config.Atmosphere)
                     {
@@ -785,8 +826,8 @@ public sealed class Plugin : IDalamudPlugin
                 }
             }
 
-            scene.Submit(camera, pos, draws, suppressBoard: holoBoardYielding);
-            gallery.SubmitDraw(camera, draws);
+            scene.Submit(camera, pos, draws, suppressBoard, skipWindowMask: lyricsOnly);
+            if (!lyricsOnly) gallery.SubmitDraw(camera, draws);
             draws.Draw();
         }
         finally

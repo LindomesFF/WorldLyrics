@@ -3,6 +3,7 @@ using System.Windows.Forms;
 using Dalamud.Bindings.ImGui;
 using WorldLyrics.Core.DepthOcclusion;
 using WorldLyrics.Rendering;
+using static WorldLyrics.Studio;
 
 namespace WorldLyrics.Gallery;
 
@@ -26,6 +27,7 @@ internal sealed class GallerySettingsUi(GalleryOptions c, ImageCatalog catalog, 
     {
         if (observedTargetRevision == catalog.TargetRevision) return;
         observedTargetRevision = catalog.TargetRevision;
+        thumbs.Clear();
         selectedIndex = -1;
         requestedManualItem = null;
     }
@@ -42,8 +44,8 @@ internal sealed class GallerySettingsUi(GalleryOptions c, ImageCatalog catalog, 
 
     private static readonly string[] PlacementNames = Placements.Select(static p => p.Label).ToArray();
     private static readonly string[] AnchorNames = ["钉在世界坐标", "弹性跟随角色", "定点舞台"];
-    private static readonly string[] FrameModes = ["自动（透明图无框 / 矩形图细框）", "全部使用极简细框", "无边框直出"];
-    private static readonly string[] Effects = ["柔和淡入淡出", "轻浮升起", "缩放淡入", "流光擦入"];
+    private static readonly string[] FrameModes = ["自动", "细边框", "无边框"];
+    private static readonly string[] Effects = ["淡入", "升起", "缩放", "擦入"];
     private static readonly int[] ResolutionChoices = [512, 1024, 1536];
     private static readonly string[] ResolutionLabels = ["512 px（省显存）", "1024 px（推荐）", "1536 px（高清）"];
 
@@ -61,22 +63,6 @@ internal sealed class GallerySettingsUi(GalleryOptions c, ImageCatalog catalog, 
         return item;
     }
 
-    private static void Section(string title)
-    {
-        ImGui.Separator();
-        ImGui.TextUnformatted(title);
-    }
-
-    private static void SmallHint(string text)
-    {
-        float fontScale = ImGuiP.GetCurrentWindowRead().FontWindowScale;
-        ImGui.SetWindowFontScale(fontScale * 0.9f);
-        ImGui.PushTextWrapPos();
-        ImGui.TextDisabled(text);
-        ImGui.PopTextWrapPos();
-        ImGui.SetWindowFontScale(fontScale);
-    }
-
     private static string AnchorHint(GalleryOptions config) => config.LeavesTrail
         ? "路侧广告牌固定在世界坐标，走过后仍留在原地。"
         : config.EffectiveAnchor switch
@@ -86,255 +72,256 @@ internal sealed class GallerySettingsUi(GalleryOptions c, ImageCatalog catalog, 
             _ => "图片留在生成时的世界坐标，走开后会留在原地。",
         };
 
+    private int section, page, revision = -1;
+    private const int PageSize = 12;
+    private string search = "";
+    private readonly List<int> matches = [];
+    private readonly ImageTextureCache thumbs = cache.CreatePreviewCache();
+    private static readonly ImageStyle Thumbnail = new(FrameMode.None, Vector3.One, 1, 0, false, 256);
+    private bool separateFades = c.FadeIn != c.FadeOut;
+
     public bool Draw(string depthStatus)
     {
         EditingDirectory = false;
         SyncCatalogTarget();
         bool changed = PollFolderBrowse();
-
-        changed |= ImGui.Checkbox("启用世界图片", ref c.Enabled);
+        changed |= Toggle("世界图片", ref c.Enabled, "显示图库中的图片", 10 * E);
         ImGui.SameLine();
         ImGui.BeginDisabled(catalog.Items.Count == 0);
-        if (ImGui.Button("立即投放下一张"))
+        if (ImGui.Button("下一张"))
         {
             if (!c.Enabled) { c.Enabled = true; changed = true; }
             requestedNext = true;
         }
         ImGui.EndDisabled();
         ImGui.SameLine();
-        if (ImGui.Button("清空当前画面")) clear();
-
-        ImGui.TextWrapped(catalog.Status);
-
-        if (DepthOcclusionRenderer.Included)
+        if (ImGui.Button("清空画面")) clear();
+        ImGui.SameLine();
+        if (ImGui.Button("管理图库")) ImGui.OpenPopup("管理");
+        if (ImGui.BeginPopup("管理"))
         {
-            changed |= ImGui.Checkbox("[实验性] 图片 3D 深度遮挡", ref c.DepthOcclusion);
-            string status = !c.DepthOcclusion ? "已关闭" : (depthStatus == "已关闭" ? "等待可见的 3D 世界内容" : depthStatus);
-            SmallHint($"3D 深度状态：{status}");
-        }
-        else
-        {
-            SmallHint(depthStatus);
-        }
-
-        if (ImGui.BeginTabBar("WorldLyricsGalleryTabs"))
-        {
-            if (ImGui.BeginTabItem("图库与轮播"))
+            ImGui.SetNextItemWidth(23 * E);
+            if (ImGui.InputTextWithHint("##directory", "图片文件夹", ref c.ImageDirectory, 512)) changed = true;
+            EditingDirectory = ImGui.IsItemActive();
+            if (ImGui.IsItemDeactivatedAfterEdit()) catalog.RefreshAsync(c.ImageDirectory, c.IncludeSubdirectories);
+            ImGui.SameLine();
+            ImGui.BeginDisabled(folderBrowse is { IsCompleted: false });
+            if (ImGui.Button("浏览")) StartFolderBrowse();
+            ImGui.EndDisabled();
+            if (ImGui.Checkbox("包含子文件夹", ref c.IncludeSubdirectories))
             {
-                changed |= DrawLibraryTab();
-                ImGui.EndTabItem();
+                changed = true;
+                catalog.RefreshAsync(c.ImageDirectory, c.IncludeSubdirectories);
             }
-            if (ImGui.BeginTabItem("图片空间与避让"))
+            if (ImGui.Button("刷新图库"))
             {
-                changed |= DrawSpaceTab();
-                ImGui.EndTabItem();
+                cache.ClearFailed();
+                thumbs.Clear();
+                catalog.RefreshAsync(c.ImageDirectory, c.IncludeSubdirectories);
             }
-            if (ImGui.BeginTabItem("外观与动效"))
-            {
-                changed |= DrawAppearanceTab();
-                ImGui.EndTabItem();
-            }
-            ImGui.EndTabBar();
+            ImGui.SameLine();
+            if (ImGui.Button("清理显存缓存")) { cache.Clear(); thumbs.Clear(); }
+            ImGui.TextUnformatted($"图片与缩略图    {(cache.ResidentBytes + thumbs.ResidentBytes) / 1048576f:F1} MB");
+            ImGui.TextDisabled("仅本地读取    PNG / JPG / WebP / BMP / GIF    ≤ 16 MB");
+            ImGui.TextWrapped(catalog.Status);
+            ImGui.EndPopup();
         }
+        Tabs("gallery", ref section, ["图库与播放", "空间布局", "外观与动效"]);
+        if (section == 0) changed |= DrawLibrary();
+        if (section == 1) changed |= DrawSpaceTab(depthStatus);
+        if (section == 2) changed |= DrawAppearanceTab();
         return changed;
     }
 
-    private bool DrawLibraryTab()
+    private bool DrawLibrary()
     {
         bool changed = false;
-        Section("本地图片文件夹");
-        float browseWidth = ImGui.CalcTextSize("浏览...").X + ImGui.GetStyle().FramePadding.X * 2f;
-        float gap = ImGui.GetStyle().ItemSpacing.X;
-        ImGui.SetNextItemWidth(Math.Max(140f, ImGui.GetContentRegionAvail().X - browseWidth - gap));
-        if (ImGui.InputText("##ImageDirectory", ref c.ImageDirectory, 512))
-            changed = true;
-        EditingDirectory = ImGui.IsItemActive();
-        if (ImGui.IsItemDeactivatedAfterEdit()) catalog.RefreshAsync(c.ImageDirectory, c.IncludeSubdirectories);
-        ImGui.SameLine();
-        ImGui.BeginDisabled(folderBrowse is { IsCompleted: false });
-        if (ImGui.Button("浏览...")) StartFolderBrowse();
-        ImGui.EndDisabled();
-
-        if (ImGui.Checkbox("包含子文件夹", ref c.IncludeSubdirectories))
-        {
-            changed = true;
-            catalog.RefreshAsync(c.ImageDirectory, c.IncludeSubdirectories);
-        }
-        ImGui.SameLine();
-        if (ImGui.Button("刷新图库"))
-        {
-            cache.ClearFailed();
-            catalog.RefreshAsync(c.ImageDirectory, c.IncludeSubdirectories);
-        }
-        ImGui.SameLine();
-        if (ImGui.Button("清理显存缓存"))
-            cache.Clear();
-
-        SmallHint($"仅读取所选文件夹中的图片（PNG / JPG / WebP / BMP / GIF，单文件 ≤ 16 MB），不联网上传或请求外部在线服务。当前显存占用：{cache.ResidentBytes / (1024f * 1024f):F1} MB（{cache.ResidentCount} 张）");
-
-        Section("轮播与时长");
-        changed |= ImGui.Checkbox("自动轮播浮现", ref c.AutoSpawn);
-        if (c.AutoSpawn)
-        {
-            ImGui.Indent();
-            changed |= ImGui.Checkbox("随机顺序（不连续重复）", ref c.RandomOrder);
-            changed |= ImGui.SliderFloat("生成间隔 (s)", ref c.Interval, 1f, 60f, "%.1f", ImGuiSliderFlags.AlwaysClamp);
-            ImGui.Unindent();
-        }
-        changed |= ImGui.SliderFloat("淡入 (s)", ref c.FadeIn, 0.05f, 3f, "%.2f", ImGuiSliderFlags.AlwaysClamp);
-        changed |= ImGui.SliderFloat("停留 (s)", ref c.Hold, 1.5f, 60f, "%.1f", ImGuiSliderFlags.AlwaysClamp);
-        changed |= ImGui.SliderFloat("淡出 (s)", ref c.FadeOut, 0.05f, 3f, "%.2f", ImGuiSliderFlags.AlwaysClamp);
-
-        Section("手动投放指定图片");
         if (catalog.Items.Count == 0)
         {
-            SmallHint("暂无可投放图片，请先指定包含图片的本地文件夹。");
+            ImGui.TextWrapped(catalog.Status);
+            ImGui.BeginDisabled(folderBrowse is { IsCompleted: false });
+            if (ImGui.Button("选择图片文件夹")) StartFolderBrowse();
+            ImGui.EndDisabled();
         }
         else
         {
-            if (selectedIndex < 0 || selectedIndex >= catalog.Items.Count) selectedIndex = 0;
-            string currentName = catalog.Items[selectedIndex].DisplayName;
-            if (ImGui.BeginCombo("选择图片", currentName))
+            ImGui.SetNextItemWidth(W - 16 * E);
+            bool reset = ImGui.InputTextWithHint("##search", "搜索图片文件名", ref search, 160);
+            if (revision != catalog.Revision || reset)
             {
+                revision = catalog.Revision;
+                matches.Clear();
+                string query = search.Trim();
                 for (int i = 0; i < catalog.Items.Count; i++)
-                {
-                    bool isSelected = i == selectedIndex;
-                    if (ImGui.Selectable(catalog.Items[i].DisplayName, isSelected))
-                        selectedIndex = i;
-                    if (isSelected) ImGui.SetItemDefaultFocus();
-                }
-                ImGui.EndCombo();
+                    if (catalog.Items[i].DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)) matches.Add(i);
+                page = 0;
+                selectedIndex = -1;
             }
-            if (ImGui.Button("投放所选图片"))
+            int pages = Math.Max(1, (matches.Count + PageSize - 1) / PageSize);
+            ImGui.SameLine();
+            ImGui.BeginDisabled(page == 0);
+            if (ImGui.Button("<")) { page--; selectedIndex = -1; }
+            ImGui.EndDisabled();
+            ImGui.SameLine();
+            ImGui.TextUnformatted($"{page + 1} / {pages}");
+            ImGui.SameLine();
+            ImGui.BeginDisabled(page >= pages - 1);
+            if (ImGui.Button(">")) { page++; selectedIndex = -1; }
+            ImGui.EndDisabled();
+            ImGui.SameLine();
+            ImGui.TextDisabled($"{matches.Count} 张");
+            Hint(catalog.Status);
+            if (matches.Count == 0) ImGui.TextUnformatted("没有匹配的图片");
+            var dl = ImGui.GetWindowDrawList();
+            float w = (W - 3 * Gap) / 4, h = Math.Min(w * .60f, 5.3f * E);
+            for (int i = 0; i < PageSize && i + page * PageSize < matches.Count; i++)
+            {
+                int index = matches[i + page * PageSize];
+                var item = catalog.Items[index];
+                if (i % 4 != 0) ImGui.SameLine();
+                ImGui.PushID(i);
+                var p = ImGui.GetCursorScreenPos();
+                var size = new Vector2(w, h);
+                if (ImGui.InvisibleButton("##photo", size)) selectedIndex = index;
+                bool hot = ImGui.IsItemHovered();
+                if (ImGui.IsItemVisible())
+                {
+                    dl.AddRectFilled(p, p + size, Hex(0x202128), .28f * E);
+                    var texture = thumbs.Get(ImageTextureCache.Key.For(item, Thumbnail), out float aspect, out bool failed);
+                    if (texture != null)
+                    {
+                        var fit = new Vector2(aspect, 1) * Math.Min((w - 6) / aspect, h - 6);
+                        var min = p + (size - fit) * .5f;
+                        dl.AddImage(texture.Handle, min, min + fit);
+                    }
+                    else
+                    {
+                        string state = failed ? "无法读取" : "···";
+                        dl.AddText(p + (size - ImGui.CalcTextSize(state)) * .5f, Hex(Muted), state);
+                    }
+                    dl.AddRect(p, p + size, Hex(index == selectedIndex ? Coral : hot ? Muted : Line), .28f * E, ImDrawFlags.None, index == selectedIndex ? 2 : 1);
+                }
+                Hint(item.DisplayName);
+                ImGui.PopID();
+            }
+            bool hasSelection = selectedIndex >= 0 && selectedIndex < catalog.Items.Count;
+            ImGui.BeginDisabled(!hasSelection);
+            if (ImGui.Button("投放所选图片") && hasSelection)
             {
                 if (!c.Enabled) { c.Enabled = true; changed = true; }
                 requestedManualItem = catalog.Items[selectedIndex];
             }
+            ImGui.EndDisabled();
+            if (hasSelection)
+            {
+                ImGui.SameLine();
+                ImGui.TextUnformatted(Fit(catalog.Items[selectedIndex].DisplayName, W));
+            }
+        }
+
+        Caption("播放节奏");
+        int mode = !c.AutoSpawn ? 0 : c.RandomOrder ? 2 : 1;
+        if (Tabs("mode", ref mode, ["手动", "顺序", "随机"]))
+        {
+            c.AutoSpawn = mode != 0;
+            if (c.AutoSpawn) c.RandomOrder = mode == 2;
+            changed = true;
+        }
+        if (c.AutoSpawn) changed |= Range("生成间隔", ref c.Interval, 1, 60, "%.1f s");
+        if (separateFades) changed |= Timing(ref c.FadeIn, ref c.Hold, ref c.FadeOut, 1.5f, 60);
+        else
+        {
+            if (Range("过渡时长", ref c.FadeIn, .05f, 3, "%.2f s")) { c.FadeOut = c.FadeIn; changed = true; }
+            changed |= Range("停留时间", ref c.Hold, 1.5f, 60, "%.1f s");
+        }
+        if (ImGui.SmallButton(separateFades ? "统一淡入淡出" : "分开调整淡入淡出"))
+        {
+            separateFades = !separateFades;
+            if (!separateFades) { c.FadeOut = c.FadeIn; changed = true; }
         }
         return changed;
     }
 
-    private bool DrawSpaceTab()
+    private bool DrawSpaceTab(string depthStatus)
     {
-        bool changed = false;
-        Section("生成与锚定");
+        Caption("空间布局");
         int mode = Array.FindIndex(Placements, p => p.Mode == c.Placement);
         if (mode < 0) mode = 2;
-        if (ImGui.Combo("生成位置模式", ref mode, PlacementNames, PlacementNames.Length))
-        {
-            c.Placement = Placements[mode].Mode;
-            changed = true;
-        }
-
-        int anchorMode = (int)c.EffectiveAnchor;
+        bool changed = Select("生成位置", ref mode, PlacementNames);
+        if (changed) c.Placement = Placements[mode].Mode;
+        int anchor = (int)c.EffectiveAnchor;
         ImGui.BeginDisabled(c.LeavesTrail);
-        if (ImGui.Combo("锚定方式", ref anchorMode, AnchorNames, AnchorNames.Length))
+        if (Select("锚定方式", ref anchor, AnchorNames))
         {
-            c.WorldAnchor = (WorldAnchorMode)anchorMode;
+            c.WorldAnchor = (WorldAnchorMode)anchor;
             changed = true;
         }
         ImGui.EndDisabled();
-        SmallHint(AnchorHint(c));
-
+        Hint(AnchorHint(c));
         if (c.EffectiveAnchor == WorldAnchorMode.Stage)
         {
-            ImGui.Indent();
             ImGui.BeginDisabled(!scene.CanLockStage);
-            if (ImGui.Button("锁定当前位置为舞台")) scene.LockStage();
+            if (ImGui.Button("锁定当前位置")) scene.LockStage();
             ImGui.EndDisabled();
             ImGui.SameLine();
             if (ImGui.Button("清除舞台")) scene.ClearStage();
-            ImGui.TextWrapped(scene.StagePosition is { } stage
-                ? $"舞台已锁定  X {stage.X:F1}  Y {stage.Y:F1}  Z {stage.Z:F1}"
-                : "舞台未锁定，图片以角色当前位置为基准生成。");
-            ImGui.Unindent();
+            ImGui.SameLine();
+            ImGui.TextDisabled(scene.StagePosition is { } stage ? $"X {stage.X:F1}   Y {stage.Y:F1}   Z {stage.Z:F1}" : "尚未锁定");
         }
-
-        if (c.Placement is GallerySpawnMode.ForwardFan or GallerySpawnMode.Around360 or GallerySpawnMode.TrailPath)
+        changed |= SpatialControls(mode, ref c.Distance, ref c.Elevation, ref c.ImageHeight, ref c.MaxPlanes,
+            ref c.RandomSpreadDeg, ref c.RandomDistanceRange, ref c.RandomElevationRange, WorldImageScene.Capacity, true);
+        Caption("显示规则");
+        changed |= Scenes(ref c.HideInDuty, ref c.HideInCutscene, ref c.HideInCombat);
+        changed |= Toggle("在 GPose 中显示", ref c.EnableGPose);
+        if (DepthOcclusionRenderer.Included)
         {
-            ImGui.Indent();
-            if (c.Placement == GallerySpawnMode.ForwardFan)
-                changed |= ImGui.SliderFloat("扇形左右半角 (°)", ref c.RandomSpreadDeg, 10f, 180f, "%.0f", ImGuiSliderFlags.AlwaysClamp);
-            if (c.Placement is GallerySpawnMode.ForwardFan or GallerySpawnMode.Around360)
-            {
-                changed |= ImGui.SliderFloat("随机距离浮动 (±m)", ref c.RandomDistanceRange, 0f, 12f, "%.1f", ImGuiSliderFlags.AlwaysClamp);
-                changed |= ImGui.SliderFloat("随机高度浮动 (±m)", ref c.RandomElevationRange, 0f, 4f, "%.2f", ImGuiSliderFlags.AlwaysClamp);
-            }
-            if (c.Placement == GallerySpawnMode.TrailPath)
-                SmallHint("图片沿行进路线左右交替排列，停步后沿最后行进方向继续。");
-            ImGui.Unindent();
+            changed |= Toggle("图片 3D 深度遮挡    ·    实验性", ref c.DepthOcclusion);
+            if (c.DepthOcclusion) ImGui.TextWrapped(depthStatus);
         }
-
-        Section("尺寸与数量");
-        string distLabel = c.Placement switch
-        {
-            GallerySpawnMode.OverheadRing => "漂浮半径（基准距离 m）",
-            GallerySpawnMode.Around360 => "环绕半径 (m)",
-            _ => "前方距离 (m)",
-        };
-        changed |= ImGui.SliderFloat(distLabel, ref c.Distance, 2.5f, 35f, "%.2f", ImGuiSliderFlags.AlwaysClamp);
-        changed |= ImGui.SliderFloat("相对角色脚底高度 (m)", ref c.Elevation, 0.2f, 8f, "%.2f", ImGuiSliderFlags.AlwaysClamp);
-        changed |= ImGui.SliderFloat("图片基准高度 (m)", ref c.ImageHeight, 0.4f, 6f, "%.2f", ImGuiSliderFlags.AlwaysClamp);
-        changed |= ImGui.SliderInt("最多同时存在张数", ref c.MaxPlanes, 1, WorldImageScene.Capacity, "%d", ImGuiSliderFlags.AlwaysClamp);
-
-        Section("显示与避让");
-        changed |= ImGui.Checkbox("自动避让游戏菜单窗口", ref c.OccludeByGameWindows);
-        changed |= ImGui.Checkbox("副本内隐藏", ref c.HideInDuty);
-        ImGui.SameLine();
-        changed |= ImGui.Checkbox("过场动画 / 对话时隐藏", ref c.HideInCutscene);
-        ImGui.SameLine();
-        changed |= ImGui.Checkbox("战斗中隐藏", ref c.HideInCombat);
-        changed |= ImGui.Checkbox("在 GPose 中显示", ref c.EnableGPose);
         return changed;
     }
 
     private bool DrawAppearanceTab()
     {
         bool changed = false;
-        Section("极简视觉边界");
+        Caption("图片边框");
         int frameMode = (int)c.FrameMode;
-        if (ImGui.Combo("边框模式", ref frameMode, FrameModes, FrameModes.Length))
+        if (Tabs("frame", ref frameMode, FrameModes, icons: true))
         {
             c.FrameMode = (FrameMode)frameMode;
             changed = true;
         }
         if (c.FrameMode != FrameMode.None)
         {
-            ImGui.Indent();
-            changed |= ImGui.ColorEdit3("细框颜色", ref c.FrameColor);
-            changed |= ImGui.SliderFloat("细框不透明度", ref c.FrameOpacity, 0.05f, 1f, "%.2f", ImGuiSliderFlags.AlwaysClamp);
-            changed |= ImGui.SliderFloat("圆角半径 (px)", ref c.CornerRadius, 0f, 32f, "%.0f", ImGuiSliderFlags.AlwaysClamp);
-            changed |= ImGui.Checkbox("轻柔背投影", ref c.SoftShadow);
-            ImGui.Unindent();
+            changed |= Color("细框颜色", ref c.FrameColor);
+            changed |= Range("细框不透明度", ref c.FrameOpacity, 0.05f, 1f, "%.2f");
+            changed |= Range("圆角半径 (px)", ref c.CornerRadius, 0f, 32f, "%.0f");
         }
 
-        Section("画质与通透度");
+        Caption("画质与通透度");
         int resIndex = Array.IndexOf(ResolutionChoices, c.MaxTextureSide);
         if (resIndex < 0) resIndex = 1;
-        if (ImGui.Combo("单图最大清晰度", ref resIndex, ResolutionLabels, ResolutionLabels.Length))
+        if (Select("单图清晰度", ref resIndex, ResolutionLabels))
         {
             c.MaxTextureSide = ResolutionChoices[resIndex];
             changed = true;
         }
-        changed |= ImGui.SliderFloat("全局不透明度", ref c.Opacity, 0.15f, 1f, "%.2f", ImGuiSliderFlags.AlwaysClamp);
-        changed |= ImGui.Checkbox("远景距离淡化", ref c.DistanceFade);
-        changed |= ImGui.Checkbox("背面自动翻转正看", ref c.ReadableBackface);
-        changed |= ImGui.SliderFloat("单牌弧面弯曲度", ref c.PlaneCurvature, -1f, 1f, "%.2f", ImGuiSliderFlags.AlwaysClamp);
+        changed |= Range("全局不透明度", ref c.Opacity, 0.15f, 1f, "%.2f");
+        changed |= Toggle("远景距离淡化", ref c.DistanceFade);
+        changed |= Range("单牌弧面弯曲度", ref c.PlaneCurvature, -1f, 1f, "%.2f");
 
-        Section("出入场与悬浮呼吸");
+        Caption("出入场与悬浮呼吸");
         int effect = (int)c.EntryEffect;
-        if (ImGui.Combo("出入场动效", ref effect, Effects, Effects.Length))
+        if (Tabs("entry", ref effect, Effects, icons: true))
         {
             c.EntryEffect = (GalleryEntryEffect)effect;
             changed = true;
         }
-        changed |= ImGui.Checkbox("悬浮呼吸", ref c.Hover);
+        changed |= Toggle("悬浮呼吸", ref c.Hover);
         if (c.Hover)
         {
-            ImGui.Indent();
-            changed |= ImGui.SliderFloat("呼吸速度倍率", ref c.BreathSpeed, 0f, 4f, "%.2f", ImGuiSliderFlags.AlwaysClamp);
-            changed |= ImGui.SliderFloat("呼吸幅度倍率", ref c.BreathAmplitude, 0f, 4f, "%.2f", ImGuiSliderFlags.AlwaysClamp);
-            ImGui.Unindent();
+            changed |= Range("呼吸速度倍率", ref c.BreathSpeed, 0f, 4f, "%.2f");
+            changed |= Range("呼吸幅度倍率", ref c.BreathAmplitude, 0f, 4f, "%.2f");
         }
         return changed;
     }
@@ -401,6 +388,7 @@ internal sealed class GallerySettingsUi(GalleryOptions c, ImageCatalog catalog, 
 
     public void Dispose()
     {
+        thumbs.Dispose();
         lock (browseLock)
         {
             disposed = true;

@@ -11,8 +11,10 @@ internal sealed class ImageTextureCache(
 {
     public ImageTextureCache(ITextureProvider provider, IPluginLog log)
         : this(img => provider.CreateFromRaw(RawImageSpecification.Rgba32(img.Width, img.Height), img.Rgba, "WorldLyrics image"),
-               ex => log.Warning(ex, "WorldLyrics failed to decode or upload a local image."))
+               ex => log.Warning("Local image decode or upload failed ({ErrorType}).", ex.GetType().Name))
     { }
+
+    internal ImageTextureCache CreatePreviewCache() => new(upload, reportFailure, decoder);
 
     internal const long ByteBudget = 48L * 1024 * 1024;
     internal const int MaxEntries = 16;

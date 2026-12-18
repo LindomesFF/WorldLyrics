@@ -34,7 +34,7 @@ public sealed record RasterStyle
     public bool Outline { get; init; }
     public Vector3 OutlineColor { get; init; } = Vector3.Zero;
     public float OutlineWidth { get; init; } = 2;
-    public bool Shadow { get; init; }
+    public bool Shadow { get; init; } = true;
     public Vector3 ShadowColor { get; init; } = Vector3.Zero;
     public float ShadowX { get; init; } = 3;
     public float ShadowY { get; init; } = 4;

@@ -46,12 +46,17 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
                                  double Born, double Created, bool Ambient, float Seed, string? Translation = null)
     {
         public Vector3 Center { get; set; } = Center;
+        public Vector3 Normal { get; set; } = Normal;
+        public Vector3 Right { get; set; } = Right;
+        public LayoutPass Layout;
+        public double FinishedAt = double.PositiveInfinity;
         public PatternCard? Pattern;
         public TextureCache.Key TextureKey;
         public bool LivePlacement;
         public Vector3? FollowOffset;
         public Vector3 SpringCenter, SpringVelocity;
-        public readonly string Caption = (Translation == null ? Text : Text + "\n" + Translation).Replace('\n', ' ');
+        public string? Translation { get; set; } = Translation;
+        public string Caption = (Translation == null ? Text : Text + "\n" + Translation).Replace('\n', ' ');
         public PoseAdjustment Adjustment = new();
         public ShatterEffect? Burst;
         public Feedback Feedback;
@@ -112,7 +117,7 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
     private Vector3 smoothedVelocity, instantVelocity, fromFeet, trailHeading;
     private int trailSide = 1;
     private int roadsideSlot;
-    private double lastDrawTime, realTime;
+    private double lastDrawTime, lastStepTime, realTime;
     private Plane? currentLyric;
     public double Time { get; private set; }
     public bool Frozen { get; private set; }
@@ -139,6 +144,8 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
             Frozen = freeze;
             if (freeze) SetLifestyleContext(Lifestyle.None, default);
             lastFeet = null;
+            sampleFeet = null;
+            travelVelocity = default;
             smoothedVelocity = Vector3.Zero;
         }
     }
@@ -147,15 +154,28 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
     {
         if (currentLyric != null)
         {
+            currentLyric.FinishedAt = Time;
             currentLyric.SkipReveal = true;
             currentLyric.SweepDuration = 0;
         }
         currentLyric = null;
     }
 
-    public void UpdateLyric(double elapsed, bool resumed)
+    public void UpdateLyric(double elapsed, bool resumed, string? translation = null)
     {
         if (currentLyric is not { } p) return;
+        // Warm the bilingual face while the original stays visible. Keep position, timing and animation.
+        if (p.Translation == null && translation is { Length: > 0 } && p.Recipe == null && !Frozen)
+        {
+            var key = new TextureCache.Key(p.Text, translation, ink);
+            if (cache.Get(ref key, out _, out _) != null)
+            {
+                p.Translation = translation;
+                p.Caption = (p.Text + "\n" + translation).Replace('\n', ' ');
+                if (p.Layout == LayoutPass.None && p.GlyphSize != default && CanCompose)
+                    p.Layout = LayoutPass.FitOnly;
+            }
+        }
         if (resumed && p.PlaybackElapsed.HasValue)
         {
             p.ResumeCorrection = p.SweepElapsed(Time) - elapsed;
@@ -165,31 +185,41 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
         if (elapsed < p.SweepDuration) p.LastLyricTime = Time;
     }
 
-    public void TrackMovement(Vector3 player, CameraFrame? camera = null)
+    public void TrackMovement(Vector3 player, CameraFrame? camera = null, bool inFlight = false, bool gpose = false,
+                              bool mounted = false)
     {
+        inGPose = gpose;
+        onMount = mounted || inFlight;
         float dt = lastDrawTime > 0 ? (float)Math.Clamp(realTime - lastDrawTime, 0.0005, 0.25) : 1f / 60f;
+        SampleTravel(player, dt, inFlight, gpose);
         fromFeet = lastFeet ?? player;
-        if (Frozen || realTime - lastDrawTime > 0.25 || Vector3.DistanceSquared(player, fromFeet) > 900f * dt * dt)
+        // When position updates are slower than rendering, test a step against the
+        // elapsed movement time. Keep the original frame delta for anchor animation.
+        float stepDt = travelVelocity == default ? dt : Math.Max(dt, (float)Math.Min(0.05, realTime - lastStepTime));
+        if (player != fromFeet || travelVelocity == default) lastStepTime = realTime;
+        if (Frozen || realTime - lastDrawTime > 0.25 || Vector3.DistanceSquared(player, fromFeet) > 900f * stepDt * stepDt)
             fromFeet = player;
         lastFeet = player;
         lastDrawTime = realTime;
         if (!Frozen && camera is { } view) UpdateWorldAnchors(player, view, dt);
-        instantVelocity = (player - fromFeet) / dt;
-        smoothedVelocity = Vector3.Lerp(smoothedVelocity, instantVelocity, 1f - MathF.Exp(-16f * dt));
+        instantVelocity = (player - fromFeet) / stepDt;
+        if (instantVelocity != default || travelVelocity == default)
+            smoothedVelocity = Vector3.Lerp(smoothedVelocity, instantVelocity, 1f - MathF.Exp(-16f * stepDt));
         var heading = new Vector3(instantVelocity.X, 0, instantVelocity.Z);
         if (!Frozen && heading.LengthSquared() > 0.0004f)
             trailHeading = Vector3.Normalize(heading);
     }
 
-    public void Clear()
+    public void Clear(bool keepMovement = false)
     {
         SetLifestyleContext(Lifestyle.None, default);
         while (planes.Count > 0) Remove(planes.Count - 1);
-        lastFeet = null;
-        smoothedVelocity = trailHeading = Vector3.Zero;
         trailSide = 1;
         roadsideSlot = 0;
         ringSlot = 0;
+        if (keepMovement) return;
+        lastFeet = sampleFeet = null;
+        smoothedVelocity = trailHeading = travelVelocity = Vector3.Zero;
         lastDrawTime = 0;
     }
 
@@ -218,18 +248,20 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
         return distance;
     }
 
-    private (Vector3 Center, Vector3 Front) RandomPlacement(Vector3 player, Vector3 heading, bool around)
+    private (Vector3 Center, Vector3 Front) RandomPlacement(Vector3 player, TravelPlacement placement, bool around)
     {
+        var heading = placement.Heading;
         float baseAngle = MathF.Atan2(heading.X, heading.Z);
-        float spread = Math.Clamp(config.RandomSpreadDeg, 5f, 180f) * MathF.PI / 180f;
+        float distanceRange = float.Lerp(config.RandomDistanceRange, Math.Min(config.RandomDistanceRange, 0.35f), placement.Focus);
+        float heightRange = float.Lerp(config.RandomElevationRange, Math.Min(config.RandomElevationRange, 0.10f), placement.Focus);
         float best = -1f;
         var result = (player, heading);
         for (int i = 0; i < 8; ++i)
         {
-            float angle = around ? Random.Shared.NextSingle() * MathF.Tau : baseAngle + Signed() * spread;
+            float angle = around ? Random.Shared.NextSingle() * MathF.Tau : baseAngle + Signed() * placement.Spread;
             var front = new Vector3(MathF.Sin(angle), 0, MathF.Cos(angle));
-            float dist = MathF.Max(around ? 2.2f : 3f, config.Distance + Signed() * config.RandomDistanceRange);
-            float elev = MathF.Max(0.55f, config.Elevation + Signed() * config.RandomElevationRange);
+            float dist = MathF.Max(around ? 2.2f : 3f, placement.Distance + Signed() * distanceRange);
+            float elev = MathF.Max(0.55f, config.Elevation + Signed() * heightRange) + placement.Rise;
             var center = player + front * dist + Vector3.UnitY * elev;
             float spacing = Spacing(center);
             if (spacing > best) { best = spacing; result = (center, front); }
@@ -242,9 +274,10 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
 
     private enum RoadsideZone { Ahead, Beside, Behind }
 
-    private Vector3? RoadsideCenter(Vector3 player, Vector3 heading, Vector3 side, float speed, CameraFrame camera)
+    private Vector3? RoadsideCenter(Vector3 player, TravelPlacement placement, Vector3 side, float speed, CameraFrame camera)
     {
         const float spacing = 5f, eyeClearance = 4.6f;
+        var heading = placement.Heading;
         float lateralOffset = 3.0f + Math.Max(0f, config.TextHeight - 0.85f) * 0.9f + 1.2f * Random.Shared.NextSingle();
         var lane = player + side * lateralOffset + Vector3.UnitY * config.Elevation;
         ReadOnlySpan<RoadsideZone> zones = (RoadsideZone)roadsideSlot switch
@@ -260,6 +293,7 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
             if (zone == RoadsideZone.Ahead)
             {
                 float ahead = Math.Clamp(config.Distance * 0.55f, 3.5f, 9.5f) + Math.Clamp(speed * 0.35f, 0f, 4.5f);
+                ahead = float.Lerp(ahead, Math.Max(ahead, placement.Distance), placement.Focus);
                 for (int i = 0; i <= Capacity / 2 + 1; i++)
                     if (VisibleSlot(ahead + i * spacing) is { } center) return center;
             }
@@ -275,7 +309,8 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
 
         Vector3? VisibleSlot(float along)
         {
-            var candidate = lane + heading * along;
+            float rise = Math.Clamp(along / placement.Distance, -1, 1) * placement.Rise;
+            var candidate = lane + heading * along + Vector3.UnitY * rise;
             var clip = camera.Clip(candidate);
             return clip.Z >= PerspectivePlane.Near + PerspectivePlane.FadeRange + 1.5f &&
                    MathF.Abs(clip.X) <= clip.Z * 0.88f && MathF.Abs(clip.Y) <= clip.Z * 0.88f &&
@@ -295,7 +330,8 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
     }
 
     public void Spawn(string text, Vector3 player, float yaw, CameraFrame camera, bool ambient,
-                      double sweepDuration = 0, bool synced = false, string? translation = null, PatternCard? pattern = null)
+                      double sweepDuration = 0, bool synced = false, string? translation = null, PatternCard? pattern = null,
+                      double? remainingSeconds = null)
     {
         if (!float.IsFinite(player.LengthSquared()) || !float.IsFinite(yaw)) return;
         var feet = player;
@@ -304,14 +340,16 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
         var horizontal = new Vector3(camera.Forward.X, 0, camera.Forward.Z);
         var cameraFront = horizontal.LengthSquared() > 0.0001f ? Vector3.Normalize(horizontal) : playerFront;
         var front = config.Placement == SpawnMode.PlayerFront ? playerFront : cameraFront;
-        var center = player + front * config.Distance + Vector3.UnitY * config.Elevation;
+        if (config.LeavesTrail && trailHeading != Vector3.Zero) front = trailHeading;
+        var placement = PredictPlacement(front, remainingSeconds);
+        var center = player + front * placement.Distance + Vector3.UnitY * (config.Elevation + placement.Rise);
         int slot = ringSlot;
         if (config.LeavesTrail)
         {
-            var heading = trailHeading == Vector3.Zero ? cameraFront : trailHeading;
+            var heading = placement.Heading;
             var side = Vector3.Cross(heading, Vector3.UnitY) * trailSide;
             float speed = new Vector2(smoothedVelocity.X, smoothedVelocity.Z).Length();
-            if (RoadsideCenter(player, heading, side, speed, camera) is not { } roadside) return;
+            if (RoadsideCenter(player, placement, side, speed, camera) is not { } roadside) return;
             center = roadside;
             var (sin, cos) = MathF.SinCos((24f + 8f * Random.Shared.NextSingle()) * MathF.PI / 180f);
             front = Vector3.Normalize(side * cos + heading * sin);
@@ -320,7 +358,7 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
         else if (config.Placement is SpawnMode.ForwardFan or SpawnMode.Around360)
         {
             bool around = config.Placement == SpawnMode.Around360;
-            (center, front) = RandomPlacement(player, cameraFront, around);
+            (center, front) = RandomPlacement(player, placement, around);
             var fromCamera = new Vector3(center.X - camera.Eye.X, 0, center.Z - camera.Eye.Z);
             if (around && fromCamera.LengthSquared() > 0.01f) front = Vector3.Normalize(fromCamera);
         }
@@ -349,10 +387,15 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
             front = Vector3.Normalize(Vector3.Transform(front, Quaternion.CreateFromAxisAngle(right, pitch)));
             right = Vector3.Normalize(Vector3.Transform(right, Quaternion.CreateFromAxisAngle(-front, roll)));
         }
-        if (!Frozen)
+        bool compose = CanCompose && !ambient && pattern == null;
+        bool fixedSlot = config.LeavesTrail || config.Placement is SpawnMode.Around360 or SpawnMode.OverheadRing;
+        if (!Frozen && (!compose || fixedSlot))
             foreach (var other in planes)
                 if (Vector3.DistanceSquared(other.AdjustedCenter, center) < 1) other.Exit = Math.Min(other.Exit, Time);
         var p = AddPlane(text, center, front, right, ambient, false, translation);
+        if (compose)
+            p.Layout = fixedSlot ? LayoutPass.FitOnly :
+                placement.Focus > 0.35f ? LayoutPass.OnPath : LayoutPass.Place;
         p.Pattern = pattern;
         p.LivePlacement = !config.LeavesTrail && !Frozen;
         if (config.Placement == SpawnMode.OverheadRing) p.ModeScale = 0.65f;
@@ -410,7 +453,8 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
             if (old.Recipe != null) continue;
             var slot = FormationSlot(slotIndex++, count, camera, frame);
             var moved = old with { Center = slot.Center, Normal = -slot.Facing, Right = slot.Right,
-                LivePlacement = false, FollowOffset = null, Vertical = Vector3.UnitY, WidthLimit = slot.Width, HeightLimit = slot.Height,
+                LivePlacement = false, FollowOffset = null, Layout = LayoutPass.None, FinishedAt = double.PositiveInfinity,
+                Vertical = Vector3.UnitY, WidthLimit = slot.Width, HeightLimit = slot.Height,
                 ModeScale = 1f, Adjustment = new() { Opacity = old.Adjustment.Opacity }, RippleBorn = double.NegativeInfinity, Touching = false };
             planes[i] = moved;
             if (ReferenceEquals(currentLyric, old)) currentLyric = moved;
@@ -520,7 +564,8 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
         return ceiling * (1 - 0.65f * far);
     }
 
-    public void Submit(CameraFrame camera, Vector3 player, WorldDrawList drawList, bool suppressBoard = false)
+    public void Submit(CameraFrame camera, Vector3 player, WorldDrawList drawList, bool suppressBoard = false,
+        bool skipWindowMask = false)
     {
         if (!Frozen)
             while (planes.Count > Math.Clamp(config.MaxPlanes, 1, Capacity)) Remove(0);
@@ -533,17 +578,18 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
             double end = p.Recipe is { } recipe ? p.BurstBorn +
                 (recipe.Style.Dynamics.Interaction == InteractionMode.Meteor ? MeteorEffect.LifetimeFor(recipe.Seed) : ShatterEffect.Lifetime) : exit + config.FadeOut;
             if (!Frozen && Time >= end) { Remove(i); continue; }
-            Prepare(p, ink, player, exit, camera.Eye);
+            Prepare(p, ink, player, exit, camera);
             if (p.Texture != null)
             {
                 float depth = Vector3.DistanceSquared(camera.Eye, p.Pose.Center);
                 p.OpacityFactor = OpacityFactor(config.Opacity, p.Adjustment.Opacity, config.DistanceFade, depth);
                 p.Alpha *= p.OpacityFactor;
                 drawList.Add("lyrics", camera.Clip(p.Pose.Center).Z, camera, (list, cam) => DrawSinglePlane(list, cam, p),
-                    config.OccludeByGameWindows, config.DepthOcclusion);
+                    !skipWindowMask && config.OccludeByGameWindows, config.DepthOcclusion);
             }
             ++i;
         }
+        ApplyLyricFocus(camera);
         if (!suppressBoard && PrepareBoard() is var companion && companion != default)
         {
             var center = Board.Center;
@@ -601,7 +647,7 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
                 double end = p.Recipe is { } recipe ? p.BurstBorn +
                     (recipe.Style.Dynamics.Interaction == InteractionMode.Meteor ? MeteorEffect.LifetimeFor(recipe.Seed) : ShatterEffect.Lifetime) : exit + config.FadeOut;
                 if (!Frozen && Time >= end) { Remove(i); continue; }
-                Prepare(p, ink, player, exit, camera.Eye);
+                Prepare(p, ink, player, exit, camera);
                 if (p.Texture != null)
                 {
                     float depth = Vector3.DistanceSquared(camera.Eye, p.Pose.Center);
@@ -619,6 +665,7 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
                 }
                 ++i;
             }
+            ApplyLyricFocus(camera);
             var companion = PrepareBoard();
             if (count == 0 && companion == default) return;
             var list = ImGui.GetBackgroundDrawList();
@@ -646,7 +693,7 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
         }
     }
 
-    private void Prepare(Plane p, Ink ink, Vector3 player, double exit, Vector3 eye)
+    private void Prepare(Plane p, Ink ink, Vector3 player, double exit, in CameraFrame camera)
     {
         if (p.Recipe is { } recipe && p.Burst == null)
         {
@@ -671,9 +718,10 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
         {
             p.GlyphSize = glyphSize;
             if (inkBounds != default) p.InkBounds = inkBounds;
+            if (p.Layout != LayoutPass.None) Compose(p, player, camera);
             cache.Pin(p.TextureKey);
             p.FramePin = true;
-            if (!Animate(p, glyphSize, player, exit, eye))
+            if (!Animate(p, glyphSize, player, exit, camera.Eye))
                 return;
             ClearFeedback(p);
             if (!available.TryPop(out var collision)) { p.Recipe = null; return; }
@@ -708,8 +756,7 @@ internal sealed partial class WorldScene(TextureCache cache, Configuration confi
         p.Alpha = motion.Alpha;
         p.Flash = motion.Flash;
         p.Pose = Pose(p, motion);
-        float scale = Math.Min(config.TextHeight * p.ModeScale * (p.Pattern?.Scale ?? 1) / TextRaster.Em, Math.Min(p.WidthLimit / glyphSize.X, p.HeightLimit / glyphSize.Y));
-        scale *= p.Adjustment.Scale * motion.Scale;
+        float scale = NominalScale(p, glyphSize) * p.Adjustment.Scale * motion.Scale;
         if (!float.IsFinite(scale) || scale <= 0) scale = 0.0001f;
         p.HalfWidth = glyphSize.X * scale * 0.5f;
         p.HalfHeight = glyphSize.Y * scale * 0.5f;

@@ -8,7 +8,7 @@ internal sealed class TextureCache(Func<Pixels, IDalamudTextureWrap> upload, Act
 {
     public TextureCache(ITextureProvider provider, IPluginLog log, FontCatalog fonts)
         : this(p => provider.CreateFromRaw(RawImageSpecification.Rgba32(p.Width, p.Height), p.Rgba, "WorldLyrics card"),
-               ex => log.Warning(ex, "Could not create a WorldLyrics card texture."), fonts) { }
+               ex => log.Warning("Card texture creation failed ({ErrorType}).", ex.GetType().Name), fonts) { }
 
     internal const int ByteBudget = 32 * 1024 * 1024;
     // ParticleCatalog can lazily upload at most 32 small RGBA images alongside card textures.

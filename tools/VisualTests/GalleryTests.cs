@@ -167,6 +167,13 @@ internal static class GalleryTests
         ipc.PublishLyrics(track1, sheet1, cfg);
         var cap1 = ipc.GetCaption();
         Check(cap1.Text == "Hello world" && cap1.Translation == "你好世界" && !cap1.Dormant, "caption matches active sheet");
+        cfg.OffsetMs = 200;
+        cfg.Remember(track1, new(OffsetMs: 300));
+        ipc.PublishLyrics(track1, Lrc.Parse("test", "[00:05.00]First\n[00:05.45]Second"), cfg);
+        Check(ipc.GetCaption().Text == "Second", "IPC and board use combined per-song/global offset");
+        cfg.Remember(track1, SongPreference.Default);
+        ipc.PublishConfig(cfg);
+        Check(ipc.GetCaption().Text == "First", "restoring global offset updates IPC without a new sheet");
         currentPlayback = currentPlayback with { Track = track2 };
         var capMismatch = ipc.GetCaption();
         Check(capMismatch.Dormant && capMismatch.Text == "Song B", "mismatched track never pairs with previous song sheet");
@@ -219,6 +226,9 @@ internal static class GalleryTests
             }
 
             using var catalog = new ImageCatalog();
+            Check(LocalFiles.IsLocalDrive(DriveType.Fixed) && LocalFiles.IsLocalDrive(DriveType.Removable) &&
+                !LocalFiles.IsLocalDrive(DriveType.Network) && !LocalFiles.IsLocalDrive(DriveType.Unknown) &&
+                !LocalFiles.IsLocalDrive(DriveType.NoRootDirectory), "mapped and unknown drives are not local");
             catalog.Refresh("https://example.com/not-local", false);
             Check(catalog.Items.Count == 0 && catalog.Status.Contains("URI"), "URI path rejected before filesystem access");
             foreach (string path in new[] { @"\\localhost\gallery", "//localhost/gallery", @"\\?\" + tempA.FullName,
@@ -361,7 +371,7 @@ internal static class GalleryTests
             var cfg = new Configuration
             {
                 Enabled = true,
-                Gallery = galleryCfg,
+                Gallery = galleryCfg, SmartComposition = true,
                 Placement = SpawnMode.CameraFront,
                 Distance = 10f,
                 OccludeByGameWindows = false,
@@ -374,7 +384,8 @@ internal static class GalleryTests
             activeCatalog.Refresh(tempA.FullName, false);
             lyricScene.BeginFrame(false, 10);
             imgScene.BeginFrame(false, 10);
-            lyricScene.Spawn("Front Lyric", Vector3.Zero, 0, cam, false, 10);
+            lyricScene.Spawn("Front Lyric", Vector3.Zero, 0, cam, false, 10, synced: true, translation: "前方歌词");
+            lyricScene.UpdateLyric(1, resumed: false);
             Check(imgScene.Spawn(activeCatalog.Items[0], Vector3.Zero, 0, cam), "gallery spawn");
             lyricScene.Board.Update(cfg.Board, Vector3.Zero, 0, cam, 10, new("Board", null, 0.5f, false), true);
             lyricScene.Board.Update(cfg.Board, Vector3.Zero, 0, cam, 11, new("Board", null, 0.5f, false), true);
@@ -403,7 +414,8 @@ internal static class GalleryTests
                         imgScene.Submit(cam, draws);
                         draws.Flush(list, () => null);
                         draws.EndFrame();
-                        if (imgCache.ResidentCount == 1 && textCache.GetReticle() != null && list.VtxBuffer.Size > 0)
+                        if (imgCache.ResidentCount == 1 && textCache.GetReticle() != null &&
+                            lyricScene.Planes.Single().GlyphSize != default && list.VtxBuffer.Size > 0)
                         {
                             if (++readyFrames >= 4)
                             {
@@ -416,7 +428,8 @@ internal static class GalleryTests
                     Check(imgCache.ResidentCount == 1 && verticesWithBoard > 0, "unified draw list rendered both lyrics, board, and gallery image");
 
                     list._ResetForNewFrame();
-                    list.PushClipRectFullScreen();
+                    // This standalone draw list has no ImGui.NewFrame to populate the fullscreen clip rect.
+                    list.PushClipRect(Vector2.Zero, cam.HalfSize * 2);
                     list.PushTextureID(ImGui.GetFontTexIdWhitePixel());
                     lyricScene.Submit(cam, Vector3.Zero, draws, suppressBoard: true);
                     imgScene.Submit(cam, draws);
@@ -424,6 +437,58 @@ internal static class GalleryTests
                     draws.EndFrame();
                     Check(list.VtxBuffer.Size > 0 && list.VtxBuffer.Size < verticesWithBoard,
                         "suppressBoard yields companion board cleanly when WorldHolo board is active");
+
+                    cfg.ShowLyricsWhenUiHidden = cfg.OccludeByGameWindows = true;
+                    int RenderLyrics(bool hidden)
+                    {
+                        list._ResetForNewFrame();
+                        list.PushClipRect(Vector2.Zero, cam.HalfSize * 2);
+                        list.PushTextureID(ImGui.GetFontTexIdWhitePixel());
+                        lyricScene.Submit(cam, Vector3.Zero, draws, suppressBoard: hidden, skipWindowMask: hidden);
+                        try { draws.Flush(list, () => hidden ? throw new Exception("hidden menu mask") : null); }
+                        finally { draws.EndFrame(); }
+                        return list.VtxBuffer.Size;
+                    }
+                    lyricScene.BeginFrame(false, 12);
+                    lyricScene.UpdateLyric(2, resumed: false);
+                    int lyricsOnly = RenderLyrics(cfg.LyricsOnlyWhenUiHidden(false));
+                    int restored = RenderLyrics(false);
+                    Check(lyricsOnly > 0, $"timed lyrics should render on hidden HUD ({lyricsOnly} vertices, {restored} restored)");
+                    Check(!lyricScene.Frozen && lyricScene.Planes.Single().PlaybackElapsed == 2, "playback clock continues");
+                    Check(lyricScene.Board.Ready && restored > lyricsOnly, "board returns when showing the HUD");
+                    Console.WriteLine("PASS  Hidden UI bilingual lyric draw, playback clock, window masking and board restoration");
+                    lyricScene.Clear();
+                    lyricScene.Spawn("Timing", Vector3.Zero, 0, cam, false, 8, synced: true);
+                    var current = lyricScene.Planes.Single();
+                    var originalSlot = current.Center;
+                    lyricScene.BeginFrame(false, 13);
+                    Check(SpinWait.SpinUntil(() =>
+                    {
+                        lyricScene.UpdateLyric(1, false);
+                        return RenderLyrics(true) > 0;
+                    }, 5000), "original visible before translation");
+                    var pos = current.Center; // Layout settles when the original glyphs are first visible.
+                    Check(pos != originalSlot && current.Layout == WorldScene.LayoutPass.None,
+                        "live submission resolves the initial player overlap before rendering");
+                    Check(SpinWait.SpinUntil(() =>
+                    {
+                        lyricScene.UpdateLyric(1.5, false, "时间");
+                        Check(RenderLyrics(true) > 0, "no blank frame while warming bilingual texture");
+                        return current.Translation == "时间";
+                    }, 5000) && ReferenceEquals(current, lyricScene.Planes.Single()) && current.Center == pos &&
+                       current.PlaybackElapsed == 1.5 && current.Caption == "Timing 时间", "late translation in place");
+                    Console.WriteLine("PASS  Late translation while rendering, preserving vertices, current plane and clock");
+                    lyricScene.EndLyric();
+                    lyricScene.Spawn("Next", Vector3.Zero, 0, cam, false, 4, synced: true);
+                    lyricScene.BeginFrame(false, 14);
+                    Check(SpinWait.SpinUntil(() =>
+                    {
+                        lyricScene.UpdateLyric(1, false);
+                        return RenderLyrics(true) > 0 && lyricScene.Planes[^1].GlyphSize != default;
+                    }, 5000) && current.OpacityFactor is > 0 and <= 0.49f &&
+                       lyricScene.Planes[^1].OpacityFactor == 1 && current.Center == pos,
+                       "hidden HUD draw keeps current lyrics bright and history fixed");
+                    Console.WriteLine("PASS  First-frame composition and history brightness in actual hidden HUD submission");
                 }
                 finally { list.Destroy(); }
             }

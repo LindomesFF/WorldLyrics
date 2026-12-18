@@ -5,6 +5,9 @@ namespace WorldLyrics.Rendering;
 
 internal static class LocalFiles
 {
+    internal static bool IsLocalDrive(DriveType type) =>
+        type is DriveType.Fixed or DriveType.Removable or DriveType.Ram or DriveType.CDRom;
+
     internal static bool TryResolveLocalPath(string? raw, out string fullPath)
     {
         fullPath = "";
@@ -14,11 +17,11 @@ internal static class LocalFiles
         try
         {
             string resolved = Path.GetFullPath(trimmed);
-            if (!HasDriveRoot(resolved)) return false;
+            if (!HasDriveRoot(resolved) || !IsLocalDrive(new DriveInfo(resolved[..3]).DriveType)) return false;
             fullPath = resolved;
             return true;
         }
-        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException) { return false; }
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException or UnauthorizedAccessException) { return false; }
 
         static bool HasDriveRoot(string path) => path.Length >= 3 && char.IsAsciiLetter(path[0]) &&
             path[1] == ':' && path[2] is '\\' or '/';
@@ -32,8 +35,10 @@ internal static class LocalFiles
 
         internal DirectoryChain(string path)
         {
+            // A mapped drive may have changed since the catalog was indexed.
+            if (!TryResolveLocalPath(path, out var localPath)) throw new IOException("仅支持本地磁盘目录");
             var ancestors = new Stack<string>();
-            for (var dir = new DirectoryInfo(path); dir != null; dir = dir.Parent)
+            for (var dir = new DirectoryInfo(localPath); dir != null; dir = dir.Parent)
                 ancestors.Push(dir.FullName);
             try
             {

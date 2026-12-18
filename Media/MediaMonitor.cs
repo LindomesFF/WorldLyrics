@@ -4,6 +4,7 @@ using System.Runtime.Versioning;
 using Manager = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager;
 using Session = Windows.Media.Control.GlobalSystemMediaTransportControlsSession;
 using Status = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus;
+using MediaType = Windows.Media.MediaPlaybackType;
 
 namespace WorldLyrics.Media;
 
@@ -14,11 +15,24 @@ internal sealed class MediaMonitor : IDisposable
     private readonly CancellationTokenSource stop = new();
     private readonly SemaphoreSlim signal = new(0, 1);
     private readonly Task worker;
-    private volatile Playback snapshot = Playback.Idle("正在连接 SMTC");
-    public Playback Current => snapshot;
-    public MediaMonitor(Dalamud.Plugin.Services.IPluginLog? log = null)
+    private sealed record Reading(PlayerOption Preference, Playback Value);
+    private volatile Reading reading;
+    private long nextId;
+    internal PlayerPicker Picker { get; }
+    public Playback Current
+    {
+        get
+        {
+            var value = reading;
+            return ReferenceEquals(value.Preference, Picker.Preference) ? value.Value : Playback.Idle("正在切换播放器");
+        }
+    }
+
+    public MediaMonitor(Dalamud.Plugin.Services.IPluginLog? log = null, string preferredApp = "")
     {
         this.log = log;
+        Picker = new(preferredApp, () => Wake(null, EventArgs.Empty));
+        reading = new(Picker.Preference, Playback.Idle("正在连接 SMTC"));
         worker = Task.Run(Run);
     }
 
@@ -31,7 +45,7 @@ internal sealed class MediaMonitor : IDisposable
     {
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 17763))
         {
-            snapshot = Playback.Idle("SMTC 需要 Windows 10 1809 或更新版本");
+            reading = new(Picker.Preference, Playback.Idle("SMTC 需要 Windows 10 1809 或更新版本"));
             return;
         }
         var token = stop.Token;
@@ -41,8 +55,9 @@ internal sealed class MediaMonitor : IDisposable
             catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
             catch (Exception ex)
             {
-                log?.Warning(ex, "SMTC monitor faulted.");
-                snapshot = Playback.Idle($"SMTC 暂不可用 ({ex.GetType().Name})");
+                log?.Warning("SMTC monitor faulted ({ErrorType}).", ex.GetType().Name);
+                Picker.Publish(PlayerList.Empty);
+                reading = new(Picker.Preference, Playback.Idle($"SMTC 暂不可用 ({ex.GetType().Name})"));
                 try { await Task.Delay(2000, token).ConfigureAwait(false); }
                 catch (OperationCanceledException) { return; }
             }
@@ -106,8 +121,12 @@ internal sealed class MediaMonitor : IDisposable
     private async Task Observe(CancellationToken token)
     {
         var manager = await ReadAsync(Manager.RequestAsync(), token).ConfigureAwait(false);
+        var route = new PlayerSelection();
+        Dictionary<Session, PlayerOption> known = [];
+        var titles = new Dictionary<long, Task<string>>();
         Session? session = null;
-        Track? track = null;
+        Track? candidateTrack = null;
+        MediaType? metadataType = null;
         int dirty = 1;
         bool subscribedCurrent = false, subscribedSessions = false;
         bool subMeta = false, subPlayback = false, subTimeline = false;
@@ -119,7 +138,7 @@ internal sealed class MediaMonitor : IDisposable
         void Unsubscribe(Action action)
         {
             try { action(); }
-            catch (Exception ex) { log?.Debug(ex, "SMTC event unsubscribe failed."); }
+            catch (Exception ex) { log?.Debug("SMTC event unsubscribe failed ({ErrorType}).", ex.GetType().Name); }
         }
         void Detach()
         {
@@ -141,14 +160,51 @@ internal sealed class MediaMonitor : IDisposable
             subscribedSessions = true;
             while (!token.IsCancellationRequested)
             {
-                var next = manager.GetCurrentSession();
+                var preference = Picker.Preference;
+                var system = manager.GetCurrentSession();
+                var live = new Dictionary<Session, PlayerOption>();
+                void Add(Session item)
+                {
+                    if (known.TryGetValue(item, out var existing)) live[item] = existing;
+                    else
+                    {
+                        string app;
+                        try { app = Truncate(item.SourceAppUserModelId, MaxAppIdLength); }
+                        catch (System.Runtime.InteropServices.COMException) { return; }
+                        live[item] = new(++nextId, app);
+                    }
+                }
+                foreach (var item in manager.GetSessions()) Add(item);
+                if (system != null && !live.ContainsKey(system))
+                {
+                    system = ListedSession(system, live);
+                    if (system != null && !live.ContainsKey(system)) Add(system);
+                }
+                known = live;
+                long systemId = system != null && known.TryGetValue(system, out var current) ? current.Id : 0;
+                var options = known.Values.OrderBy(s => s.Id).ToArray();
+                long selected = route.Select(preference, options, systemId);
+                var next = known.FirstOrDefault(pair => pair.Value.Id == selected).Key;
+                // Inspect other media titles only when the player menu is opened.
+                // These requests never enter the lyric lookup path or delay playback.
+                if (Picker.TakeTitleRequest())
+                {
+                    foreach (var (candidate, option) in known)
+                        if (option.Id != selected && !titles.ContainsKey(option.Id))
+                            titles[option.Id] = ReadMenuTitle(candidate, token);
+                }
+                foreach (var (candidate, option) in known)
+                    if (titles.TryGetValue(option.Id, out var title) && title.IsCompletedSuccessfully)
+                        known[candidate] = option with { Title = title.Result };
+                foreach (long id in titles.Keys.Where(id => titles[id].IsCompleted).ToArray()) titles.Remove(id);
                 if (!Equals(next, session))
                 {
                     Detach();
                     session = next;
                     previous = null;
                     awaitingTimeline = false;
-                    track = null;
+                    candidateTrack = null;
+                    metadataType = null;
                     Interlocked.Exchange(ref dirty, 1);
                     if (session != null)
                     {
@@ -160,22 +216,31 @@ internal sealed class MediaMonitor : IDisposable
                         subTimeline = true;
                     }
                 }
-                if (session == null) snapshot = Playback.Idle("等待媒体会话");
+                if (session == null)
+                {
+                    reading = new(preference, Playback.Idle(preference.App == "" ? "等待媒体会话" :
+                        "等待 " + PlayerOption.Label(preference.App)));
+                }
                 else
                 {
                     if (Interlocked.Exchange(ref dirty, 0) != 0 || Stopwatch.GetElapsedTime(lastMetadata).TotalSeconds >= 4)
                     {
                         var props = await ReadAsync(session.TryGetMediaPropertiesAsync(), token).ConfigureAwait(false);
-                        track = BuildTrack(session.SourceAppUserModelId, props?.Title, props?.Artist, props?.AlbumTitle);
+                        metadataType = props?.PlaybackType;
+                        candidateTrack = BuildTrack(session.SourceAppUserModelId, props?.Title, props?.Artist, props?.AlbumTitle);
                         lastMetadata = Stopwatch.GetTimestamp();
                     }
                     var info = session.GetPlaybackInfo();
                     var timeline = session.GetTimelineProperties();
                     var playing = info.PlaybackStatus == Status.Playing;
+                    var track = route.Observe(selected, candidateTrack, playing,
+                        info.PlaybackStatus is Status.Closed or Status.Stopped,
+                        metadataType is MediaType.Video or MediaType.Image ||
+                        info.PlaybackType is MediaType.Video or MediaType.Image);
                     var rate = info.PlaybackRate is double r && double.IsFinite(r) && r > 0 ? r : 1;
                     var stamp = Stopwatch.GetTimestamp();
                     var raw = (timeline.Position, timeline.LastUpdatedTime);
-                    var old = snapshot;
+                    var old = Current;
                     var length = Math.Max(0, (timeline.EndTime - timeline.StartTime).TotalSeconds);
                     var reported = Math.Max(0, (timeline.Position - timeline.StartTime).TotalSeconds);
                     bool newTrack = track != old.Track || previous == null;
@@ -201,8 +266,11 @@ internal sealed class MediaMonitor : IDisposable
                     }
                     // When a client repeats the same timeline on pause/resume, freeze/resume our estimate.
                     previous = raw;
-                    snapshot = new(track, playing, position, length, rate, stamp, info.PlaybackStatus.ToString(), revision);
+                    if (!ReferenceEquals(preference, Picker.Preference)) continue;
+                    known[session] = known[session] with { Title = candidateTrack?.Title ?? "" };
+                    reading = new(preference, new(track, playing && track != null, position, length, rate, stamp, info.PlaybackStatus.ToString(), revision));
                 }
+                Picker.Publish(new(known.Values.OrderBy(s => s.Id).ToArray(), selected, route.Holding));
                 await signal.WaitAsync(500, token).ConfigureAwait(false);
             }
         }
@@ -212,6 +280,42 @@ internal sealed class MediaMonitor : IDisposable
             if (subscribedCurrent) { subscribedCurrent = false; Unsubscribe(() => manager.CurrentSessionChanged -= Wake); }
             if (subscribedSessions) { subscribedSessions = false; Unsubscribe(() => manager.SessionsChanged -= Wake); }
         }
+    }
+
+    // The current-session API can supply a different COM wrapper from the list.
+    // Keep the list's identity for selection, even when Windows changes focus.
+    [SupportedOSPlatform("windows10.0.17763")]
+    private static Session? ListedSession(Session system, Dictionary<Session, PlayerOption> live)
+    {
+        try
+        {
+            string app = Truncate(system.SourceAppUserModelId, MaxAppIdLength);
+            var same = live.Where(pair => string.Equals(pair.Value.App, app, StringComparison.OrdinalIgnoreCase))
+                .Select(pair => pair.Key).ToArray();
+            if (same.Length == 0) return system;
+            if (same.Length == 1) return same[0];
+
+            var reference = system.GetTimelineProperties();
+            foreach (var candidate in same)
+            {
+                var time = candidate.GetTimelineProperties();
+                if (time.LastUpdatedTime == reference.LastUpdatedTime && time.Position == reference.Position &&
+                    time.EndTime == reference.EndTime) return candidate;
+            }
+            return same.FirstOrDefault(s => s.GetPlaybackInfo().PlaybackStatus == Status.Playing) ?? same[0];
+        }
+        catch (System.Runtime.InteropServices.COMException) { return null; }
+    }
+
+    [SupportedOSPlatform("windows10.0.17763")]
+    private static async Task<string> ReadMenuTitle(Session session, CancellationToken token)
+    {
+        try
+        {
+            var props = await ReadAsync(session.TryGetMediaPropertiesAsync(), token).ConfigureAwait(false);
+            return Truncate(props?.Title, 100);
+        }
+        catch (Exception) { return ""; } // A background session may have closed mid-request.
     }
 
     // Only the SMTC projection is shipped, so bridge the two WinRT async calls here.

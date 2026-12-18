@@ -1,4 +1,5 @@
 using Dalamud.Bindings.ImGui;
+using static WorldLyrics.Studio;
 using WorldLyrics.Core.DepthOcclusion;
 using WorldLyrics.Gallery;
 using WorldLyrics.Lyrics;
@@ -7,7 +8,7 @@ using WorldLyrics.Rendering;
 
 namespace WorldLyrics;
 
-internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldScene scene, FontCatalog fonts, ParticleCatalog particles, GallerySettingsUi? galleryUi = null) : IDisposable
+internal sealed partial class SettingsUi(Configuration c, LyricLibrary library, WorldScene scene, FontCatalog fonts, ParticleCatalog particles, GallerySettingsUi? galleryUi = null, TextureCache? previewCache = null, PlayerPicker? players = null) : IDisposable
 {
     public bool Open;
     public bool FocusGalleryTab;
@@ -26,7 +27,8 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
     private string portraitText = "";
     private string presetName = "";
     private string? requestedPortrait;
-    private Task<string>? cacheClear;
+    private Task<CacheResult>? cacheClear;
+    private readonly record struct CacheResult(string Message, string? ReloadSong = null);
     internal bool EditingLrcDirectory { get; private set; }
     internal bool HasPendingSceneWork => requestedPortrait != null || RequestedSceneAction != SceneAction.None;
 
@@ -48,7 +50,6 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
     private static readonly string[] Formations = ["单条多行", "弧形环绕", "错落阶梯", "纵深斜列", "360° 环形剧场", "双翼对称", "竖排侧翼"];
 
     private static readonly string[] ShapeNames = ["圆形光点", "菱形", "流星", "弯月", "四角星芒", "爱心", "本地自定义 PNG", "爪印", "音符", "泡泡", "雪花", "闪电", "四叶草"];
-    private static readonly string[] GeometryNames = PatternCard.Geometry.Select(shape => ShapeNames[(int)shape]).ToArray();
     private static readonly string[] FillNames = ["纯色", "双色渐变", "彩虹渐变"];
 
     private static void Section(string title)
@@ -77,7 +78,7 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
         };
 
     public bool Draw(Playback playback, string source, Sheet? sheet, bool frozen, Action preview, Action reload, Action toggleFreeze,
-        Func<string, string>? depthStatusFor = null, bool holoBoardYielding = false)
+        Action<LyricVersion?> chooseVersion, Func<string, string>? depthStatusFor = null, bool holoBoardYielding = false)
     {
         if (!Open)
         {
@@ -90,237 +91,269 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
             pickerSheet = sheet;
             picked.Clear();
         }
-        ImGui.SetNextWindowSize(new Vector2(640, 560), ImGuiCond.FirstUseEver);
+        using var theme = new Studio.Theme();
+        var display = ImGui.GetIO().DisplaySize;
+        ImGui.SetNextWindowSizeConstraints(Vector2.Min(new Vector2(36 * E, 20 * E), display), display);
+        ImGui.SetNextWindowSize(Vector2.Min(new Vector2(43 * E, 52 * E), display * .92f), ImGuiCond.FirstUseEver);
         bool changed = false;
-        if (ImGui.Begin("WorldLyrics · 世界歌词与图片###WorldLyricsSettings", ref Open))
+        if (ImGui.Begin("WorldLyrics###WorldLyricsSettings", ref Open, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
         {
-            changed |= ImGui.Checkbox("启用世界空间飘字", ref c.Enabled);
-            ImGui.SameLine();
-            changed |= ImGui.Checkbox("启用世界图片", ref c.Gallery.Enabled);
-            ImGui.SameLine();
-            if (ImGui.Button("预览测试歌词")) preview();
-            ImGui.SameLine();
-            if (ImGui.Button("重新读取当前歌词")) reload();
-            ImGui.SameLine();
-            if (ImGui.Button(frozen ? "已冻结 · 点击解冻" : "冻结")) toggleFreeze();
-            if (playback.Track is { } t)
+            changed |= Header(playback, source, frozen, preview, reload, toggleFreeze);
+            if (FocusGalleryTab && galleryUi != null) { page = 3; FocusGalleryTab = false; }
+            Tabs("main", ref page, Pages, true);
+            ImGui.Spacing();
+            if (page != 2 && versions != null) StopVersionSearch();
+            if (page != 1 && previewInk != null) ClearSample();
+            if (ImGui.BeginChild("##page" + page, new Vector2(0, 0)))
             {
-                ImGui.TextWrapped($"外部 SMTC · {t.Title} — {t.Artist}");
-                ImGui.TextWrapped($"{t.Album}  ·  {t.App}");
+                switch (page)
+                {
+                    case 0: changed |= DrawSpace(depthStatusFor); break;
+                    case 1: changed |= DrawVisuals(); break;
+                    case 2: changed |= DrawSong(playback, sheet, chooseVersion, source); break;
+                    case 3: changed |= galleryUi?.Draw(depthStatusFor?.Invoke("gallery") ?? "已关闭") ?? false; break;
+                    case 4: changed |= DrawBoardSettings(depthStatusFor?.Invoke("board") ?? "已关闭", holoBoardYielding); break;
+                    case 5: changed |= DrawPose(); break;
+                }
+                ImGui.Spacing();
+            }
+            ImGui.EndChild();
+        }
+        ImGui.End();
+        return changed;
+    }
+
+    private static readonly string[] Pages = ["世界空间", "文字与星光", "音乐与歌词", "世界图片", "悬浮板", "GPose 摆拍"];
+    private int page, stylePage;
+
+    private bool Header(Playback playback, string source, bool frozen, Action preview, Action reload, Action toggleFreeze)
+    {
+        var p = ImGui.GetCursorScreenPos();
+        var dl = ImGui.GetWindowDrawList();
+        var track = playback.Track;
+        var size = 3.1f * E;
+        dl.AddRectFilled(p, p + new Vector2(size), Hex(0x462d33), .55f * E);
+        for (int i = 0; i < 5; i++)
+        {
+            float h = (i switch { 0 => .7f, 1 => 1.25f, 2 => 1.9f, 3 => 1.05f, _ => .62f }) * E;
+            var b = p + new Vector2(.65f + i * .41f, 2.46f) * E;
+            dl.AddRectFilled(b - new Vector2(0, h), b + new Vector2(E * .21f, 0), Hex(Coral), E * .08f);
+        }
+        float w = W, actions = 18.6f * E, textWidth = w - actions - size - 1.5f * E;
+        Vector2 left = p + new Vector2(size + E * .7f, .23f * E);
+        bool locked = c.LockedPlayerApp.Length > 0;
+        string app = PlayerOption.Label(locked ? c.LockedPlayerApp : track?.App ?? "");
+        string title = track?.Title ?? (locked ? $"等待 {app}" : "等待播放");
+        if (players != null) textWidth -= 1.4f * E;
+        dl.AddText(left, Hex(0xfff6f3), Fit(title, textWidth));
+        string duration = playback.Duration > 0 ? $" / {Time(playback.Duration)}" : "";
+        string time = $"{Time(playback.Position)}{duration}";
+        string artist = locked ? app : track?.Artist ?? "";
+        var line = left + new Vector2(0, 1.53f * E);
+        dl.AddText(line, Hex(Muted), track == null ? (locked ? "点击更换播放器" : "点击选择播放器") : Fit(artist, Math.Max(0, textWidth - ImGui.CalcTextSize(time).X - 2 * E)) + "   " + time);
+        bool changed = false;
+        if (players != null)
+        {
+            var area = new Vector2(w - actions - Gap, size);
+            var center = p + new Vector2(area.X - .72f * E, .5f * size);
+            if (ImGui.InvisibleButton("##choosePlayer", area))
+            {
+                players.RequestTitles();
+                ImGui.OpenPopup("选择播放器");
+            }
+            bool hover = ImGui.IsItemHovered();
+            if (hover) dl.AddRectFilled(p, p + area, Hex(Coral, .09f), E * .45f);
+            uint color = Hex(hover || locked ? Coral : Muted);
+            if (locked)
+            {
+                var r = E * .29f;
+                dl.AddCircle(center - new Vector2(0, r * .65f), r, color, 18, E * .1f);
+                dl.AddRectFilled(center + new Vector2(-1.55f, -.5f) * r, center + new Vector2(1.55f, 1.72f) * r, color, E * .13f);
             }
             else
             {
-                ImGui.TextWrapped("提示：推荐使用网易云网页版（或 Spotify / QQ 音乐等）；网易云 PC 客户端 3.x 默认不推送播放信息，识别不到可换网页版或搭配 BetterNCM 的 SMTC 插件。");
+                var bottom = center + new Vector2(0, .18f * E);
+                dl.AddLine(center + new Vector2(-.4f, -.2f) * E, bottom, color, E * .11f);
+                dl.AddLine(center + new Vector2(.4f, -.2f) * E, bottom, color, E * .11f);
             }
-            string duration = playback.Duration > 0 ? $" / {Time(playback.Duration)}" : "";
-            ImGui.TextWrapped($"{playback.Status}  {Time(playback.Position)}{duration}  ·  {source}");
-            if (ImGui.BeginTabBar("WorldLyricsTabs"))
-            {
-                if (ImGui.BeginTabItem("世界空间"))
-                {
-                    ImGui.Separator();
-                    ImGui.TextUnformatted("生成与锚定");
-                    int mode = Array.FindIndex(Placements, p => p.Mode == c.Placement);
-                    if (ImGui.Combo("生成位置模式", ref mode, PlacementNames, PlacementNames.Length))
-                    {
-                        c.Placement = Placements[mode].Mode;
-                        c.CameraHeading = c.Placement == SpawnMode.CameraFront;
-                        changed = true;
-                    }
-                    int anchorMode = (int)c.EffectiveAnchor;
-                    ImGui.BeginDisabled(c.LeavesTrail);
-                    if (Choice("锚定方式", ref anchorMode, ["钉在世界坐标", "弹性跟随角色", "定点舞台"]))
-                    {
-                        c.WorldAnchor = (WorldAnchorMode)anchorMode;
-                        changed = true;
-                    }
-                    ImGui.EndDisabled();
-                    SmallHint(AnchorHint(c));
-                    if (c.EffectiveAnchor == WorldAnchorMode.Stage)
-                    {
-                        ImGui.Indent();
-                        ImGui.BeginDisabled(!scene.CanLockStage);
-                        if (ImGui.Button("锁定当前位置为舞台")) scene.LockStage();
-                        ImGui.EndDisabled();
-                        ImGui.SameLine();
-                        if (ImGui.Button("清除舞台")) scene.ClearStage();
-                        ImGui.TextWrapped(scene.StagePosition is { } stage
-                            ? $"舞台已锁定  X {stage.X:F1}  Y {stage.Y:F1}  Z {stage.Z:F1}"
-                            : "舞台未锁定，字幕以角色当前位置为基准生成。");
-                        ImGui.Unindent();
-                    }
-                    if (c.Placement is SpawnMode.ForwardFan or SpawnMode.Around360 or SpawnMode.TrailPath)
-                    {
-                        ImGui.Indent();
-                        if (c.Placement == SpawnMode.ForwardFan)
-                            changed |= ImGui.SliderFloat("扇形左右半角 (°)", ref c.RandomSpreadDeg, 10, 180);
-                        if (c.Placement == SpawnMode.Around360)
-                            ImGui.TextWrapped("提示：歌词在四周 360° 环绕生成，转动镜头即可看到周围词句");
-                        if (c.Placement is SpawnMode.ForwardFan or SpawnMode.Around360)
-                        {
-                            changed |= ImGui.SliderFloat("随机距离浮动 (±m)", ref c.RandomDistanceRange, 0, 12);
-                            changed |= ImGui.SliderFloat("随机高度浮动 (±m)", ref c.RandomElevationRange, 0, 4);
-                        }
-                        if (c.Placement == SpawnMode.TrailPath)
-                            ImGui.TextWrapped("新句沿路左右交替，轮流出现在前方、身侧和镜头可见的斜后方。镜头拉近时会优先选身侧或前方。停步后沿最后的行进方向继续排列。");
-                        ImGui.Unindent();
-                    }
-                    ImGui.Separator();
-                    ImGui.TextUnformatted("显示与避让");
-                    changed |= ImGui.Checkbox("自动避让游戏菜单窗口", ref c.OccludeByGameWindows);
-                    if (DepthOcclusionRenderer.Included)
-                    {
-                        changed |= ImGui.Checkbox("[实验性] 歌词 3D 深度遮挡", ref c.DepthOcclusion);
-                        string rawDepth = depthStatusFor?.Invoke("lyrics") ?? "已关闭";
-                        string status = !c.DepthOcclusion ? "已关闭" : (rawDepth == "已关闭" ? "等待可见的 3D 世界内容" : rawDepth);
-                        SmallHint($"3D 深度状态：{status}");
-                    }
-                    else if (depthStatusFor != null)
-                    {
-                        SmallHint(depthStatusFor("lyrics"));
-                    }
-                    changed |= ImGui.Checkbox("副本内隐藏", ref c.HideInDuty);
-                    ImGui.SameLine();
-                    changed |= ImGui.Checkbox("过场动画 / NPC 对话时隐藏", ref c.HideInCutscene);
-                    ImGui.SameLine();
-                    changed |= ImGui.Checkbox("战斗中隐藏", ref c.HideInCombat);
-                    ImGui.Separator();
-                    ImGui.TextUnformatted("距离与时长");
-                    string distLabel = c.Placement switch
-                    {
-                        SpawnMode.OverheadRing => "漂浮半径（基准距离 m）",
-                        SpawnMode.Around360 => "环绕半径 (m)",
-                        _ => "前方距离 (m)",
-                    };
-                    changed |= ImGui.SliderFloat(distLabel, ref c.Distance, 3, 35, "%.2f", ImGuiSliderFlags.AlwaysClamp);
-                    changed |= ImGui.SliderFloat("相对角色脚底高度 (m)", ref c.Elevation, 0.2f, 8, "%.2f", ImGuiSliderFlags.AlwaysClamp);
-                    changed |= ImGui.SliderFloat("字号 (m)", ref c.TextHeight, 0.2f, 2);
-                    changed |= ImGui.SliderInt("最多共存条数", ref c.MaxPlanes, 1, 16);
-                    changed |= ImGui.SliderFloat("淡入 (s)", ref c.FadeIn, 0.05f, 3);
-                    changed |= ImGui.SliderFloat("停留 (s)", ref c.Hold, 1, 30);
-                    changed |= ImGui.SliderFloat("淡出 (s)", ref c.FadeOut, 0.05f, 3);
-                    ImGui.EndTabItem();
-                }
-                if (ImGui.BeginTabItem("文字与星光"))
-                {
-                    changed |= DrawVisuals();
-                    ImGui.EndTabItem();
-                }
-                if (ImGui.BeginTabItem("GPose 摆拍"))
-                {
-                    Section("显示与冻结");
-                    changed |= ImGui.Checkbox("允许 GPose 显示", ref c.EnableGPose);
-                    if (c.EnableGPose)
-                    {
-                        ImGui.Indent();
-                        changed |= ImGui.Checkbox("进入 GPose 时自动冻结字幕", ref c.GPoseFreeze);
-                        ImGui.Unindent();
-                    }
-                    Section("摆拍内容与阵型");
-                    ImGui.TextUnformatted("摆拍字幕内容（每行一句，按回车换行）：");
-                    int capacity = Math.Clamp(System.Text.Encoding.UTF8.GetByteCount(portraitText) + 256, 8192, PortraitInputBytes + 1);
-                    ImGui.InputTextMultiline("##PortraitText", ref portraitText, capacity, new Vector2(-1, 72));
-                    int anchor = (int)c.Anchor;
-                    if (Choice("生成锚点", ref anchor, ["镜头前方", "角色自身"]))
-                    {
-                        c.Anchor = (PoseAnchorKind)anchor;
-                        changed = true;
-                    }
-                    int formation = (int)c.Formation;
-                    if (ImGui.Combo("生成阵型", ref formation, Formations, Formations.Length))
-                    {
-                        c.Formation = (PoseFormation)formation;
-                        changed = true;
-                    }
-                    if (c.Formation != PoseFormation.Multiline)
-                    {
-                        ImGui.Indent();
-                        int split = (int)c.Split;
-                        if (Choice("拆分方式", ref split, ["自动（多行按行，单行按词/字）", "按行", "按单字"]))
-                        {
-                            c.Split = (PoseSplit)split;
-                            changed = true;
-                        }
-                        ImGui.Unindent();
-                    }
-                    ImGui.BeginDisabled(string.IsNullOrWhiteSpace(portraitText));
-                    if (ImGui.Button("按锚点生成摆拍字幕")) requestedPortrait = portraitText.Trim();
-                    ImGui.EndDisabled();
-                    ImGui.SameLine();
-                    if (ImGui.Button("清空全部字幕")) scene.Clear();
-                    if (ImGui.TreeNode("从当前歌曲选句"))
-                    {
-                        DrawPicker();
-                        ImGui.TreePop();
-                    }
-                    Section("重排与快照");
-                    ImGui.BeginDisabled(!scene.Planes.Any(p => p.Recipe == null));
-                    if (ImGui.Button("重排当前字幕为所选阵型")) RequestedSceneAction = SceneAction.Rearrange;
-                    if (ImGui.Button("导出摆拍快照到剪贴板")) RequestedSceneAction = SceneAction.Export;
-                    ImGui.EndDisabled();
-                    ImGui.SameLine();
-                    if (ImGui.Button("从剪贴板导入摆拍快照")) RequestedSceneAction = SceneAction.Import;
-                    if (ImGui.TreeNode("完整冻结场景（WLS1）"))
-                    {
-                        ImGui.BeginDisabled(!scene.Frozen || scene.Planes.Count == 0);
-                        if (ImGui.Button("复制冻结场景码")) RequestedSceneAction = SceneAction.LegacyExport;
-                        ImGui.EndDisabled();
-                        ImGui.SameLine();
-                        if (ImGui.Button("从剪贴板还原并冻结场景")) RequestedSceneAction = SceneAction.LegacyImport;
-                        ImGui.TreePop();
-                    }
-                    if (PoseStatus.Length > 0) ImGui.TextWrapped(PoseStatus);
-                    if (scene.Selected != null) Section("单牌微调");
-                    DrawPoseControls();
-                    ImGui.EndTabItem();
-                }
-                if (ImGui.BeginTabItem("音乐与歌词"))
-                {
-                    Section("歌词来源");
-                    changed |= ImGui.InputText("本地 LRC 目录", ref c.LrcDirectory, 512);
-                    EditingLrcDirectory = ImGui.IsItemActive();
-                    if (string.IsNullOrWhiteSpace(c.LrcDirectory)) ImGui.TextWrapped($"默认目录  {library.DefaultDirectory}");
-                    changed |= ImGui.Checkbox("查询 LRCLIB", ref c.UseLrclib);
-                    changed |= ImGui.Checkbox("允许网易云公开接口（听中文歌或需要翻译建议勾选）", ref c.UseNetEase);
-                    changed |= ImGui.Checkbox("允许 QQ 音乐公开接口（用 QQ 音乐客户端或听腾讯曲库建议勾选）", ref c.UseQqMusic);
-                    ImGui.TextWrapped("播放器提示：推荐使用网易云网页版（Edge/Chrome），或 Spotify、Apple Music、QQ 音乐。网易云 PC 客户端 3.x 默认不推送播放信息，识别不到请换网页版或搭配 BetterNCM 的 SMTC 插件（如 InfLink-rs）。");
-                    Section("歌词显示与同步");
-                    changed |= ImGui.Checkbox("显示翻译行", ref c.Translation);
-                    changed |= ImGui.SliderInt("SMTC 偏移 (ms，正值提前)", ref c.OffsetMs, -5000, 5000);
-                    Section("歌词缓存");
-                    ImGui.BeginDisabled(cacheClear is { IsCompleted: false });
-                    if (ImGui.Button("清理歌词缓存")) cacheClear = Task.Run(ClearCache);
-                    ImGui.EndDisabled();
-                    if (cacheClear != null)
-                        ImGui.TextWrapped(cacheClear.IsCompleted ? cacheClear.GetAwaiter().GetResult() : "正在清理歌词缓存…");
-                    ImGui.EndTabItem();
-                }
-                if (ImGui.BeginTabItem("纯音乐"))
-                {
-                    changed |= DrawInstrumental();
-                    ImGui.EndTabItem();
-                }
-                if (galleryUi != null)
-                {
-                    var tabFlags = FocusGalleryTab ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
-                    FocusGalleryTab = false;
-                    if (ImGui.BeginTabItem("世界图片", tabFlags))
-                    {
-                        ImGui.PushID("gallery");
-                        try { changed |= galleryUi.Draw(depthStatusFor?.Invoke("gallery") ?? "已关闭"); }
-                        finally { ImGui.PopID(); }
-                        ImGui.EndTabItem();
-                    }
-                }
-                if (ImGui.BeginTabItem("悬浮板"))
-                {
-                    changed |= DrawBoardSettings(depthStatusFor?.Invoke("board") ?? "已关闭", holoBoardYielding);
-                    ImGui.EndTabItem();
-                }
-                ImGui.EndTabBar();
-            }
+            string state = locked ? $"已锁定 {app}" : players.Players.Holding ? $"正在跟随 {app}" : "自动跟随";
+            Hint(track == null ? $"{state}，点击更换播放器" : $"{title} — {track.Artist}\n{state}    ·    点击更换\n{playback.Status}  ·  {source}");
+            changed = PlayerMenu(players);
         }
-        ImGui.End();
+        else ImGui.Dummy(new(w - actions - Gap, size));
+        ImGui.SetCursorScreenPos(p + new Vector2(w - actions, (size - H) / 2));
+        ImGui.BeginGroup();
+        if (ImGui.Button("预览")) preview();
+        ImGui.SameLine();
+        if (ImGui.Button(frozen ? "解冻" : "冻结")) toggleFreeze();
+        ImGui.SameLine();
+        if (ImGui.Button("刷新")) reload();
+        Hint("重新读取当前歌词");
+        ImGui.SameLine();
+        changed |= Toggle("启用歌词", ref c.Enabled, "启用世界空间歌词");
+        ImGui.EndGroup();
+        ImGui.Dummy(new Vector2(0, Math.Max(0, (size - H) / 2 - ImGui.GetStyle().ItemSpacing.Y)));
+        return changed;
+    }
+
+    private bool PlayerMenu(PlayerPicker picker)
+    {
+        ImGui.SetNextWindowSizeConstraints(new(22 * E, 0), new(31 * E, 23 * E));
+        if (!ImGui.BeginPopup("选择播放器")) return false;
+        bool changed = false;
+        bool locked = c.LockedPlayerApp.Length > 0;
+        var menu = picker.Players;
+        ImGui.TextDisabled("跟随哪个播放器");
+        if (ImGui.Selectable(locked ? "恢复自动跟随" : "自动跟随", !locked))
+        {
+            c.LockedPlayerApp = "";
+            picker.Choose(null);
+            changed = true;
+        }
+        Hint("优先保持正在听的歌。点选下方播放器后，关闭它也不会跳到其他软件。");
+        ImGui.Separator();
+        if (locked && menu.Current == 0)
+            ImGui.TextUnformatted(Fit($"等待 {PlayerOption.Label(c.LockedPlayerApp)}，也可以重新选择", 27 * E));
+        if (menu.Items.Length == 0 && !locked) ImGui.TextDisabled("请先在播放器里放一首歌");
+        foreach (var item in menu.Items)
+        {
+            if (item.App.Length == 0) continue;
+            string name = PlayerOption.Label(item.App);
+            string title = item.Title.Replace('\n', ' ').Replace('\r', ' ');
+            string label = name + (title.Length == 0 ? "" : "    ·    " + title);
+            bool current = item.Id == menu.Current;
+            ImGui.PushID(item.Id.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            if (ImGui.Selectable(Fit(label, 23 * E).Replace("##", "＃＃") + "###player", current && locked,
+                ImGuiSelectableFlags.None, new Vector2(25 * E, 0)))
+            {
+                c.LockedPlayerApp = item.App;
+                picker.Choose(item);
+                changed = true;
+            }
+            Hint($"{label}\n点击锁定，切歌和暂停都会跟随这个播放器。");
+            ImGui.PopID();
+        }
+        ImGui.EndPopup();
+        return changed;
+    }
+
+    private bool DrawSpace(Func<string, string>? depthStatusFor)
+    {
+        Caption("空间布局");
+        int mode = Math.Max(0, Array.FindIndex(Placements, p => p.Mode == c.Placement));
+        float half = (W - Gap) * .5f;
+        bool changed = Select("生成位置", ref mode, PlacementNames, half - E * 5, 5);
+        if (changed)
+        {
+            c.Placement = Placements[mode].Mode;
+            c.CameraHeading = c.Placement == SpawnMode.CameraFront;
+        }
+        ImGui.SameLine();
+        int anchor = (int)c.EffectiveAnchor;
+        ImGui.BeginDisabled(c.LeavesTrail);
+        if (Select("锚定方式", ref anchor, ["钉在世界坐标", "弹性跟随角色", "定点舞台"], -1, 5))
+        {
+            c.WorldAnchor = (WorldAnchorMode)anchor;
+            changed = true;
+        }
+        ImGui.EndDisabled();
+        Hint(AnchorHint(c));
+        if (c.EffectiveAnchor == WorldAnchorMode.Stage)
+        {
+            ImGui.BeginDisabled(!scene.CanLockStage);
+            if (ImGui.Button("锁定当前位置")) scene.LockStage();
+            ImGui.EndDisabled();
+            ImGui.SameLine();
+            if (ImGui.Button("清除舞台")) scene.ClearStage();
+            ImGui.SameLine();
+            ImGui.TextDisabled(scene.StagePosition is { } stage ? $"X {stage.X:F1}   Y {stage.Y:F1}   Z {stage.Z:F1}" : "尚未锁定");
+        }
+        ImGui.Spacing();
+        changed |= SpatialControls(mode, ref c.Distance, ref c.Elevation, ref c.TextHeight, ref c.MaxPlanes,
+            ref c.RandomSpreadDeg, ref c.RandomDistanceRange, ref c.RandomElevationRange, 16);
+        Caption("显示时长");
+        changed |= Timing(ref c.FadeIn, ref c.Hold, ref c.FadeOut, 1, 30);
+        Caption("显示规则");
+        Label("隐藏游戏 UI 时", 12);
+        int hud = c.ShowLyricsWhenUiHidden ? 0 : 1;
+        if (Tabs("hud", ref hud, ["保留歌词", "一并隐藏"])) { c.ShowLyricsWhenUiHidden = hud == 0; changed = true; }
+        changed |= Scenes(ref c.HideInDuty, ref c.HideInCutscene, ref c.HideInCombat);
+        changed |= Toggle("智能构图与歌词避让", ref c.SmartComposition, "新句避开角色和旧句，唱完后逐渐变淡。周身环绕时建议关闭。");
+        if (DepthOcclusionRenderer.Included)
+        {
+            changed |= Toggle("3D 深度遮挡    ·    实验性", ref c.DepthOcclusion);
+            if (c.DepthOcclusion && depthStatusFor != null) ImGui.TextWrapped(depthStatusFor("lyrics"));
+        }
+        return changed;
+    }
+
+    private bool DrawPose()
+    {
+        bool changed = false;
+        Section("显示与冻结");
+        changed |= ImGui.Checkbox("允许 GPose 显示", ref c.EnableGPose);
+        if (c.EnableGPose)
+        {
+            ImGui.Indent();
+            changed |= ImGui.Checkbox("进入 GPose 时自动冻结字幕", ref c.GPoseFreeze);
+            ImGui.Unindent();
+        }
+        Section("摆拍内容与阵型");
+        ImGui.TextUnformatted("摆拍字幕内容（每行一句，按回车换行）：");
+        int capacity = Math.Clamp(System.Text.Encoding.UTF8.GetByteCount(portraitText) + 256, 8192, PortraitInputBytes + 1);
+        ImGui.InputTextMultiline("##PortraitText", ref portraitText, capacity, new Vector2(-1, 72));
+        int anchor = (int)c.Anchor;
+        if (Choice("生成锚点", ref anchor, ["镜头前方", "角色自身"]))
+        {
+            c.Anchor = (PoseAnchorKind)anchor;
+            changed = true;
+        }
+        int formation = (int)c.Formation;
+        if (ImGui.Combo("生成阵型", ref formation, Formations, Formations.Length))
+        {
+            c.Formation = (PoseFormation)formation;
+            changed = true;
+        }
+        if (c.Formation != PoseFormation.Multiline)
+        {
+            ImGui.Indent();
+            int split = (int)c.Split;
+            if (Choice("拆分方式", ref split, ["自动（多行按行，单行按词/字）", "按行", "按单字"]))
+            {
+                c.Split = (PoseSplit)split;
+                changed = true;
+            }
+            ImGui.Unindent();
+        }
+        ImGui.BeginDisabled(string.IsNullOrWhiteSpace(portraitText));
+        if (ImGui.Button("按锚点生成摆拍字幕")) requestedPortrait = portraitText.Trim();
+        ImGui.EndDisabled();
+        ImGui.SameLine();
+        if (ImGui.Button("清空全部字幕")) scene.Clear();
+        if (ImGui.TreeNode("从当前歌曲选句"))
+        {
+            DrawPicker();
+            ImGui.TreePop();
+        }
+        Section("重排与快照");
+        ImGui.BeginDisabled(!scene.Planes.Any(p => p.Recipe == null));
+        if (ImGui.Button("重排当前字幕为所选阵型")) RequestedSceneAction = SceneAction.Rearrange;
+        if (ImGui.Button("导出摆拍快照到剪贴板")) RequestedSceneAction = SceneAction.Export;
+        ImGui.EndDisabled();
+        ImGui.SameLine();
+        if (ImGui.Button("从剪贴板导入摆拍快照")) RequestedSceneAction = SceneAction.Import;
+        if (ImGui.TreeNode("完整冻结场景（WLS1）"))
+        {
+            ImGui.BeginDisabled(!scene.Frozen || scene.Planes.Count == 0);
+            if (ImGui.Button("复制冻结场景码")) RequestedSceneAction = SceneAction.LegacyExport;
+            ImGui.EndDisabled();
+            ImGui.SameLine();
+            if (ImGui.Button("从剪贴板还原并冻结场景")) RequestedSceneAction = SceneAction.LegacyImport;
+            ImGui.TreePop();
+        }
+        if (PoseStatus.Length > 0) ImGui.TextWrapped(PoseStatus);
+        if (scene.Selected != null) Section("单牌微调");
+        DrawPoseControls();
         return changed;
     }
 
@@ -418,70 +451,6 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
         ImGui.PopStyleVar();
     }
 
-    private bool DrawInstrumental()
-    {
-        Section("纯音乐展示");
-        bool changed = ImGui.Checkbox("无同步歌词时启用纯音乐展示", ref c.Atmosphere);
-        if (!c.Atmosphere) return changed;
-        ImGui.Indent();
-        int mode = (int)c.InstrumentalDisplay;
-        if (Choice("纯音乐展示模式", ref mode, ["仅显示曲名", "仅飘图案", "曲名 + 图案"]))
-        {
-            c.InstrumentalDisplay = (InstrumentalMode)mode;
-            changed = true;
-        }
-        if (c.ShowsTitles)
-        {
-            Section("曲名设置");
-            ImGui.Indent();
-            changed |= ImGui.InputText("标题格式", ref c.TitleFormat, 256);
-            ImGui.TextUnformatted("{title} 曲名    {artist} 艺术家    {album} 专辑");
-            changed |= ImGui.Checkbox("跑图时重现标题", ref c.Repeat);
-            if (c.Repeat)
-            {
-                ImGui.Indent();
-                changed |= ImGui.SliderFloat("重现间隔 (s)", ref c.RepeatSeconds, 5, 180, "%.1f", ImGuiSliderFlags.AlwaysClamp);
-                changed |= ImGui.SliderFloat("累计移动距离 (m，0 关闭)", ref c.RepeatMeters, 0, 500, "%.1f", ImGuiSliderFlags.AlwaysClamp);
-                ImGui.Unindent();
-            }
-            changed |= ImGui.Checkbox("氛围标题星光", ref c.AmbientStars);
-            ImGui.Unindent();
-        }
-        if (c.ShowsPatterns)
-        {
-            Section("图案牌设置");
-            ImGui.Indent();
-            int source = (int)c.PatternSource;
-            if (Choice("图案来源", ref source, ["跟随字幕粒子形状", "随机几何图案", "指定内置形状", "本地自定义 PNG"]))
-            {
-                c.PatternSource = (PatternSource)source;
-                changed = true;
-            }
-            if (c.PatternSource == PatternSource.BuiltIn)
-            {
-                ImGui.Indent();
-                int index = Array.IndexOf(PatternCard.Geometry, c.PatternShape);
-                if (Choice("内置形状", ref index, GeometryNames))
-                {
-                    c.PatternShape = PatternCard.Geometry[index];
-                    changed = true;
-                }
-                ImGui.Unindent();
-            }
-            if (c.PatternSource == PatternSource.LocalPng)
-            {
-                ImGui.Indent();
-                changed |= ChooseTexture(ref c.PatternTexture);
-                ImGui.Unindent();
-            }
-            changed |= ImGui.SliderFloat("生成间隔 (s)", ref c.PatternInterval, 1.5f, 30, "%.1f", ImGuiSliderFlags.AlwaysClamp);
-            changed |= ImGui.SliderFloat("图案尺寸倍率", ref c.PatternScale, 0.6f, 3, "%.2f", ImGuiSliderFlags.AlwaysClamp);
-            ImGui.Unindent();
-        }
-        ImGui.Unindent();
-        return changed;
-    }
-
     private void DrawPicker()
     {
         if (pickerSheet is not { Lines.Length: > 0 })
@@ -538,95 +507,160 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
 
     private bool DrawVisuals()
     {
-        bool changed = false;
         var before = c.Raster;
-        if (ImGui.CollapsingHeader("风格预设与分享码", ImGuiTreeNodeFlags.DefaultOpen)) changed |= DrawPresets();
-        if (ImGui.CollapsingHeader("字体与双语排版")) changed |= DrawTypography();
-        if (ImGui.CollapsingHeader("色彩、渐变、描边与阴影")) changed |= DrawMaterial();
-        if (ImGui.CollapsingHeader("3D 厚度与极简装饰"))
+        var dynamics = c.Dynamics;
+        bool changed = DrawPresets();
+        DrawSample();
+        if (Tabs("style", ref stylePage, ["排版", "配色", "立体装饰", "动效", "粒子"])) ImGui.SetScrollY(0);
+        switch (stylePage)
         {
-            Section("立体与牌面形态");
-            changed |= ImGui.Checkbox("3D 立体厚度", ref c.Extrusion);
-            if (c.Extrusion)
-            {
-                ImGui.Indent();
-                changed |= ImGui.SliderFloat("挤压厚度 (m)", ref c.Thickness, 0.02f, 0.45f);
-                changed |= ImGui.SliderInt("背衬层数", ref c.ExtrusionLayers, 2, 8);
-                ImGui.Unindent();
-            }
-            if (Slider("单牌弧面弯曲度", c.Dynamics.PlaneCurvature, -1, 1, out var curvature))
-            {
-                c.Dynamics = c.Dynamics with { PlaneCurvature = curvature };
-                changed = true;
-            }
-            changed |= ImGui.Checkbox("背面自动翻转正读", ref c.ReadableBackface);
-            Section("极简装饰");
-            DrawDecoration();
+            case 0: changed |= DrawTypography(); break;
+            case 1: changed |= DrawMaterial(); break;
+            case 2:
+                Caption("立体与弧度");
+                changed |= Toggle("立体厚度", ref c.Extrusion);
+                if (c.Extrusion)
+                {
+                    changed |= Range("厚度", ref c.Thickness, .02f, .45f, "%.2f m");
+                    changed |= Count("背衬层数", ref c.ExtrusionLayers, 2, 8);
+                }
+                if (Slider("弯曲度", c.Dynamics.PlaneCurvature, -1, 1, out var curve))
+                    c.Dynamics = c.Dynamics with { PlaneCurvature = curve };
+                Caption("装饰");
+                DrawDecoration();
+                break;
+            case 3:
+                Caption("出入场与扫光");
+                changed |= DrawMotion();
+                Caption("人物碰撞");
+                changed |= DrawInteraction();
+                break;
+            case 4: changed |= DrawParticles(); break;
         }
-        var original = c.Dynamics;
-        if (ImGui.CollapsingHeader("动效与扫光")) changed |= DrawMotion();
-        if (ImGui.CollapsingHeader("字幕星光粒子（常驻）")) changed |= DrawParticles();
-        if (ImGui.CollapsingHeader("人物碰撞交互")) changed |= DrawInteraction();
-        return changed || before != c.Raster || original != c.Dynamics;
+        return changed || before != c.Raster || dynamics != c.Dynamics;
     }
+
+    private void DrawSample()
+    {
+        var dl = ImGui.GetWindowDrawList();
+        Vector2 p = ImGui.GetCursorScreenPos(), size = new(W, 9.6f * E);
+        var end = p + size;
+        dl.PushClipRect(p, end, true);
+        uint sky = Hex(0x131a31), horizon = Hex(0x405876), water = Hex(0x101826);
+        var shore = p + size * new Vector2(1, .77f);
+        dl.AddRectFilledMultiColor(p, shore, sky, sky, horizon, horizon);
+        dl.AddRectFilledMultiColor(new(p.X, shore.Y), end, horizon, horizon, water, water);
+        float t = (float)(ImGui.GetTime() % 600);
+        for (int i = 1; i <= 76; i++)
+        {
+            Vector2 star = p + size * new Vector2((i * 173 % 317) / 317f, .57f * (i * 137 % 211) / 211f);
+            dl.AddCircleFilled(star, .045f * E, Hex(0xdbe7ff, .55f + .28f * MathF.Sin(t + i)), 5);
+        }
+        for (int j = 0; j < 3; j++)
+        {
+            Vector2 Ridge(int i)
+            {
+                float x = i / 64f;
+                float y = .27f + .14f * j + .25f * MathF.Sin(x * 3.14f) + .048f * MathF.Sin(x * 22 + j * 4) + .025f * MathF.Sin(i * 2.24f);
+                return p + size * new Vector2(x, Math.Min(.769f, y));
+            }
+            for (int i = 0; i < 64; i++)
+            {
+                var a = Ridge(i); var b = Ridge(i + 1);
+                dl.AddQuadFilled(a, b, new(b.X, shore.Y), new(a.X, shore.Y), Hex(j == 0 ? 0x253b56 : j == 1 ? 0x1a2e48 : 0x122135));
+            }
+        }
+        for (int i = 1; i < 54; i++)
+        {
+            Vector2 a = p + size * new Vector2((i * 89 % 113) / 113f, .78f + (i * 31 % 53) / 245f);
+            dl.AddLine(a, a + new Vector2(E * (.5f + .6f * MathF.Sin(i * .33f)), 0), Hex(0xcad9ff, .21f));
+        }
+        var center = p + size * .5f;
+        var ink = new Ink(c, sampleGeneration);
+        if (previewInk != null && !previewInk.Equals(ink)) previewCache?.Clear();
+        previewInk = ink;
+        const string sample = "Where the river meets the stars";
+        var key = new TextureCache.Key(sample, c.Translation ? "河流与星光相遇" : null, ink);
+        var texture = previewCache?.Get(ref key, out _, out _);
+        if (texture != null)
+        {
+            var dims = new Vector2(texture.Width, texture.Height * .5f);
+            var half = dims * (.5f * Math.Min(size.X * .8f / dims.X, size.Y * .92f / dims.Y));
+            dl.AddImage(texture.Handle, center - half, center + half, Vector2.Zero, TextRaster.FaceUvMax, Hex(0xffffff, c.Opacity));
+        }
+        else dl.AddText(center - ImGui.CalcTextSize(sample) * .5f, ImGui.GetColorU32(new Vector4(c.Color, c.Opacity)), sample);
+        if (c.Particles)
+        {
+            var brush = ParticleBrush.Resolve(c.Dynamics, ink, particles);
+            for (int i = 0; i < Math.Min(c.ParticleCount, 32); i++)
+            {
+                float a = i * 2.4f, u = t * c.Dynamics.ParticleSpeed;
+                float x = (i * 17 % 31) / 32f + .028f, y = i % 2 == 0 ? .15f : .84f;
+                Vector2 drift = c.Dynamics.Drift switch
+                {
+                    ParticleDrift.Orbit => new(MathF.Cos(a + u), MathF.Sin(a + u)),
+                    ParticleDrift.Scatter => new Vector2(MathF.Cos(a), MathF.Sin(a)) * MathF.Sin(u),
+                    ParticleDrift.Breeze => new(MathF.Sin(u + a) * 2, .25f * MathF.Cos(u + a)),
+                    _ => new(.3f * MathF.Sin(u + a), ((a + u) % 2 - 1) * (c.Dynamics.Drift == ParticleDrift.Rise ? -1 : 1)),
+                };
+                brush.Draw(dl, p + size * new Vector2(x, y) + E * drift, .17f * E, .8f);
+            }
+        }
+        dl.PopClipRect();
+        ImGui.Dummy(size);
+        Hint("字体、配色与粒子预览。使用顶部预览可在游戏场景中查看完整动效。");
+    }
+
+    private int sampleGeneration;
+    private Ink? previewInk;
 
     private bool DrawMotion()
     {
         var d = c.Dynamics;
         bool changed = false;
         int effect = (int)c.EntryEffect;
-        if (ImGui.Combo("出入场动效", ref effect, Effects, Effects.Length))
+        if (Select("出入场动效", ref effect, Effects))
         {
             c.EntryEffect = (EntryEffect)effect;
             changed = true;
         }
         if (c.EntryEffect == EntryEffect.Custom)
         {
-            ImGui.Indent();
             var entry = d.EntryOffset;
             var exit = d.ExitOffset;
-            if (ImGui.SliderFloat3("入场位移 (右/上/法向 m)", ref entry, -3, 3, "%.2f", ImGuiSliderFlags.AlwaysClamp)) d = d with { EntryOffset = entry };
-            if (ImGui.SliderFloat3("退场位移 (右/上/法向 m)", ref exit, -3, 3, "%.2f", ImGuiSliderFlags.AlwaysClamp)) d = d with { ExitOffset = exit };
+            if (ImGui.DragFloat3("入场位移 (m)", ref entry, .02f, -3, 3, "%.2f", ImGuiSliderFlags.AlwaysClamp)) d = d with { EntryOffset = entry };
+            if (ImGui.DragFloat3("退场位移 (m)", ref exit, .02f, -3, 3, "%.2f", ImGuiSliderFlags.AlwaysClamp)) d = d with { ExitOffset = exit };
             if (Slider("起始缩放", d.StartScale, 0.25f, 2.5f, out var v)) d = d with { StartScale = v };
             if (Slider("结束缩放", d.EndScale, 0.25f, 2.5f, out v)) d = d with { EndScale = v };
             if (Slider("入场旋转 (°)", d.EntryRoll, -30, 30, out v)) d = d with { EntryRoll = v };
             if (Slider("退场旋转 (°)", d.ExitRoll, -30, 30, out v)) d = d with { ExitRoll = v };
             if (Slider("入场闪光强度", d.EntryFlash, 0, 1, out v)) d = d with { EntryFlash = v };
             int curve = (int)d.Curve;
-            if (Choice("缓动曲线", ref curve, ["Linear", "OutCubic", "EaseInOutSine", "BackOut", "Smooth"])) d = d with { Curve = (MotionCurve)curve };
-            ImGui.Unindent();
+            if (Select("缓动曲线", ref curve, ["Linear", "OutCubic", "EaseInOutSine", "BackOut", "Smooth"])) d = d with { Curve = (MotionCurve)curve };
         }
-        changed |= ImGui.Checkbox("当前句柔和扫光", ref c.LyricSweep);
+        changed |= Toggle("当前句柔和扫光", ref c.LyricSweep);
         if (c.LyricSweep)
         {
-            ImGui.Indent();
             var color = d.SweepColor;
             bool own = d.OwnSweepColor;
-            if (ImGui.Checkbox("独立扫光颜色", ref own)) d = d with { OwnSweepColor = own };
+            if (Toggle("独立扫光颜色", ref own)) d = d with { OwnSweepColor = own };
             if (own)
             {
-                ImGui.Indent();
-                if (ImGui.ColorEdit3("扫光颜色", ref color)) d = d with { SweepColor = color };
-                ImGui.Unindent();
+                if (Color("扫光颜色", ref color)) d = d with { SweepColor = color };
             }
-            if (Slider("光带半宽 (字幕宽度比例)", d.SweepWidth, 0.03f, 0.4f, out var v)) d = d with { SweepWidth = v };
+            if (Slider("光带宽度", d.SweepWidth, 0.03f, 0.4f, out var v)) d = d with { SweepWidth = v };
             if (Slider("扫光亮度倍率", d.SweepBrightness, 0, 2, out v)) d = d with { SweepBrightness = v };
-            ImGui.Unindent();
         }
         if (c.LyricSweep || c.EntryEffect == EntryEffect.SweepReveal)
         {
-            ImGui.Indent();
             int direction = (int)d.SweepDirection;
-            if (Choice("扫光 / 擦入方向", ref direction, ["左→右", "中心向外", "右→左"])) d = d with { SweepDirection = (SweepDirection)direction };
-            ImGui.Unindent();
+            if (Select("扫光方向", ref direction, ["从左到右", "中心向外", "从右到左"])) d = d with { SweepDirection = (SweepDirection)direction };
         }
-        changed |= ImGui.Checkbox("悬浮呼吸", ref c.Hover);
+        changed |= Toggle("悬浮呼吸", ref c.Hover);
         if (c.Hover)
         {
-            ImGui.Indent();
             if (Slider("呼吸速度倍率", d.BreathHz / (1.1f / MathF.Tau), 0, 8, out var v)) d = d with { BreathHz = v * (1.1f / MathF.Tau) };
             if (Slider("呼吸幅度倍率", d.BreathAmplitude / 0.045f, 0, 6, out v)) d = d with { BreathAmplitude = v * 0.045f };
-            ImGui.Unindent();
         }
         c.Dynamics = d;
         return changed;
@@ -634,36 +668,75 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
 
     private bool DrawParticles()
     {
+        Caption("粒子形状");
         var d = c.Dynamics;
-        bool changed = ImGui.Checkbox("启用字幕星光粒子", ref c.Particles);
+        var shape = d.Shape;
+        bool changed = ShapeGrid(ref shape, ref c.Particles, true);
         if (c.Particles)
         {
-            ImGui.Indent();
-            changed |= ImGui.SliderInt("每句粒子数", ref c.ParticleCount, 0, VisualStyle.MaxParticles, "%d", ImGuiSliderFlags.AlwaysClamp);
-            bool follow = d.FollowGlow;
-            if (ImGui.Checkbox("粒子跟随文字与发光颜色", ref follow)) d = d with { FollowGlow = follow };
-            var color = d.ParticleColor;
-            if (!follow)
+            if (shape == ParticleShape.CustomPng)
             {
-                ImGui.Indent();
-                if (ImGui.ColorEdit3("粒子颜色", ref color)) d = d with { ParticleColor = color };
-                ImGui.Unindent();
-            }
-            if (Slider("粒子尺寸倍率", d.ParticleSize, 0.25f, 3, out var v)) d = d with { ParticleSize = v };
-            if (Slider("粒子速度倍率", d.ParticleSpeed, 0, 4, out v)) d = d with { ParticleSpeed = v };
-            int direction = (int)d.Drift, shape = (int)d.Shape;
-            if (Choice("飘动方向", ref direction, ["向上", "向下", "环绕", "四散", "横向微风"])) d = d with { Drift = (ParticleDrift)direction };
-            if (Choice("粒子形状", ref shape, ShapeNames)) d = d with { Shape = (ParticleShape)shape };
-            if (d.Shape == ParticleShape.CustomPng)
-            {
-                ImGui.Indent();
-                var texture = d.ParticleTexture;
+                string texture = d.ParticleTexture;
                 if (ChooseTexture(ref texture)) d = d with { ParticleTexture = texture };
-                ImGui.Unindent();
             }
-            ImGui.Unindent();
+            int direction = (int)d.Drift;
+            Label("飘动方向");
+            if (Tabs("drift", ref direction, ["上升", "下落", "环绕", "四散", "横向微风"], icons: true)) d = d with { Drift = (ParticleDrift)direction };
+            changed |= Count("每句数量", ref c.ParticleCount, 1, VisualStyle.MaxParticles);
+            if (Slider("尺寸", d.ParticleSize, .25f, 3, out var v)) d = d with { ParticleSize = v };
+            if (Slider("速度", d.ParticleSpeed, 0, 4, out v)) d = d with { ParticleSpeed = v };
+            int follow = d.FollowGlow ? 0 : 1;
+            Label("粒子颜色");
+            if (Tabs("color", ref follow, ["跟随文字", "自定义"])) d = d with { FollowGlow = follow == 0 };
+            var color = d.ParticleColor;
+            if (!d.FollowGlow && Color("自定义颜色", ref color)) d = d with { ParticleColor = color };
+            if (d.Shape != shape) d = d with { Shape = shape };
+            c.Dynamics = d;
         }
-        c.Dynamics = d;
+        return changed;
+    }
+
+    private bool ShapeGrid(ref ParticleShape shape, ref bool enabled, bool full)
+    {
+        int cols = full ? 7 : 6;
+        float w = (W - (cols - 1) * Gap) / cols, h = 3.55f * E;
+        bool changed = false;
+        var dl = ImGui.GetWindowDrawList();
+        for (int i = 0; i < (full ? 14 : 12); i++)
+        {
+            int j = full ? i - 1 : i;
+            int id = j == 12 ? 6 : j >= 6 ? j + 1 : j;
+            if (i % cols != 0) ImGui.SameLine();
+            var p = ImGui.GetCursorScreenPos();
+            ImGui.PushID(i);
+            if (ImGui.InvisibleButton("##particle", new Vector2(w, h)))
+            {
+                enabled = id >= 0;
+                if (enabled) shape = (ParticleShape)id;
+                if (full && enabled && c.ParticleCount == 0) c.ParticleCount = 14;
+                changed = true;
+            }
+            bool selected = enabled ? id == (int)shape : id < 0;
+            bool hot = ImGui.IsItemHovered();
+            dl.AddRectFilled(p, p + new Vector2(w, h), Hex(selected ? 0x523137 : hot ? 0x3c3e48 : 0x22242b), .37f * E);
+            dl.AddRect(p, p + new Vector2(w, h), Hex(selected ? Coral : hot ? Muted : Studio.Line), .37f * E, ImDrawFlags.None, selected ? 2 : 1);
+            var center = p + new Vector2(w, h) * .5f;
+            float r = E * .71f;
+            uint fg = Hex(0xfff5f2);
+            if (id < 0)
+            {
+                dl.AddCircle(center, r, fg, 24, 1.8f);
+                dl.AddLine(center - new Vector2(.7f, -.7f) * r, center + new Vector2(.7f, -.7f) * r, fg, 1.8f);
+            }
+            else if (id == 6)
+            {
+                dl.AddLine(center - new Vector2(0, r), center + new Vector2(0, r), fg, 2);
+                dl.AddLine(center - new Vector2(r, 0), center + new Vector2(r, 0), fg, 2);
+            }
+            else new ParticleBrush((ParticleShape)id, Vector3.One, Vector3.One, 1, null).Draw(dl, center, E * .38f, 1);
+            Hint(id < 0 ? "关闭粒子" : ShapeNames[id]);
+            ImGui.PopID();
+        }
         return changed;
     }
 
@@ -685,9 +758,9 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
 
     private void DrawTextureLibrary()
     {
-        ImGui.TextWrapped(particles.DirectoryPath);
+        Hint(particles.DirectoryPath);
         if (ImGui.Button("刷新本地粒子")) particles.Refresh();
-        ImGui.TextWrapped(particles.Status);
+        Hint(particles.Status + "\n" + particles.DirectoryPath);
     }
 
     private bool DrawInteraction()
@@ -695,7 +768,7 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
         ReadOnlySpan<InteractionMode> modes = [InteractionMode.None, InteractionMode.Shatter, InteractionMode.Crystal, InteractionMode.WaterRipple, InteractionMode.Meteor];
         var d = c.Dynamics;
         int index = modes.IndexOf(d.Interaction);
-        bool changed = Choice("碰撞效果", ref index, ["关闭", "光尘破碎", "字块撞飞", "水波涟漪", "流星坠落"]);
+        bool changed = Select("碰撞效果", ref index, ["关闭", "光尘破碎", "字块撞飞", "水波涟漪", "流星坠落"]);
         if (changed)
         {
             d = d with { Interaction = modes[index] };
@@ -703,22 +776,16 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
         }
         if (d.Interaction is InteractionMode.Shatter or InteractionMode.Crystal)
         {
-            ImGui.Indent();
             bool dust = d.Interaction == InteractionMode.Shatter;
-            changed |= ImGui.SliderFloat(dust ? "逸散强度" : "字块撞飞强度", ref c.ShatterStrength, 0.25f, 2, "%.2f", ImGuiSliderFlags.AlwaysClamp);
-            if (dust) ImGui.TextWrapped("破碎粒子外观复用上方『字幕星光粒子』的形状、配色与尺寸设置");
-            ImGui.Unindent();
+            changed |= Range(dust ? "逸散强度" : "字块撞飞强度", ref c.ShatterStrength, 0.25f, 2, "%.2f");
+
         }
         if (d.Interaction == InteractionMode.WaterRipple)
         {
-            ImGui.Indent();
             if (Slider("涟漪强度", d.RippleStrength, 0, 2, out var value)) d = d with { RippleStrength = value };
-            if (Slider("水波扩散速度 (m/s)", d.RippleSpeed, 0.5f, 8, out value)) d = d with { RippleSpeed = value };
-            if (Slider("波纹频率 (周期/m)", d.RippleFrequency, 0.5f, 5, out value)) d = d with { RippleFrequency = value };
-            ImGui.Unindent();
+            if (Slider("扩散速度", d.RippleSpeed, 0.5f, 8, out value)) d = d with { RippleSpeed = value };
+            if (Slider("波纹频率", d.RippleFrequency, 0.5f, 5, out value)) d = d with { RippleFrequency = value };
         }
-        if (d.Interaction == InteractionMode.Meteor)
-            ImGui.TextWrapped("穿过字幕时，微光从接触处扫过字面。每次随机有 3～6 颗与字幕光尘同款的粒子拖着短尾，先后坠落。");
         c.Dynamics = d;
         return changed;
     }
@@ -726,7 +793,7 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
     private static bool Slider(string label, float current, float min, float max, out float value)
     {
         value = current;
-        return ImGui.SliderFloat(label, ref value, min, max, "%.2f", ImGuiSliderFlags.AlwaysClamp);
+        return Range(label, ref value, min, max, "%.2f");
     }
 
     private static bool Choice(string label, ref int current, string[] options) =>
@@ -734,8 +801,8 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
 
     private bool DrawTypography()
     {
-        Section("通用排版");
-        ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X * 0.48f);
+        Caption("通用排版");
+
         bool changed = ChooseFont("原文字体", ref c.Font);
         ImGui.SameLine();
         var bold = c.Raster.Bold;
@@ -746,31 +813,29 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
         if (ImGui.Checkbox("斜体", ref italic))
             c.Raster = c.Raster with { Italic = italic };
         var letterSpacing = c.Raster.LetterSpacing;
-        if (ImGui.SliderFloat("字距 (px)", ref letterSpacing, -3, 20, "%.2f", ImGuiSliderFlags.AlwaysClamp))
+        if (Range("字距 (px)", ref letterSpacing, -3, 20, "%.2f"))
             c.Raster = c.Raster with { LetterSpacing = letterSpacing };
         var lineSpacing = c.Raster.LineSpacing;
-        if (ImGui.SliderFloat("行距 (px)", ref lineSpacing, -8, 32, "%.2f", ImGuiSliderFlags.AlwaysClamp))
+        if (Range("行距 (px)", ref lineSpacing, -8, 32, "%.2f"))
             c.Raster = c.Raster with { LineSpacing = lineSpacing };
-        Section("译文排版");
+        Caption("译文排版");
         var translationFont = c.Raster.TranslationFont;
         if (ChooseFont("译文字体", ref translationFont, allowFollow: true))
             c.Raster = c.Raster with { TranslationFont = translationFont };
         var translationScale = c.Raster.TranslationScale;
-        if (ImGui.SliderFloat("译文字号比例", ref translationScale, 0.5f, 1.2f, "%.2f", ImGuiSliderFlags.AlwaysClamp))
+        if (Range("译文字号比例", ref translationScale, 0.5f, 1.2f, "%.2f"))
             c.Raster = c.Raster with { TranslationScale = translationScale };
         var translationOpacity = c.Raster.TranslationOpacity;
-        if (ImGui.SliderFloat("译文透明度", ref translationOpacity, 0.3f, 1, "%.2f", ImGuiSliderFlags.AlwaysClamp))
+        if (Range("译文透明度", ref translationOpacity, 0.3f, 1, "%.2f"))
             c.Raster = c.Raster with { TranslationOpacity = translationOpacity };
         var translationOwnColor = c.Raster.TranslationOwnColor;
-        if (ImGui.Checkbox("译文独立颜色", ref translationOwnColor))
+        if (Toggle("译文独立颜色", ref translationOwnColor))
             c.Raster = c.Raster with { TranslationOwnColor = translationOwnColor };
         if (c.Raster.TranslationOwnColor)
         {
-            ImGui.Indent();
             var translationColor = c.Raster.TranslationColor;
-            if (ImGui.ColorEdit3("译文颜色", ref translationColor))
+            if (Color("译文颜色", ref translationColor))
                 c.Raster = c.Raster with { TranslationColor = translationColor };
-            ImGui.Unindent();
         }
         if (ImGui.TreeNode("本地字体目录与刷新"))
         {
@@ -778,6 +843,7 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
             if (ImGui.Button("刷新本地字体"))
             {
                 fonts.Refresh();
+                sampleGeneration++;
                 scene.RefreshInk(fontsChanged: true);
             }
             ImGui.TextWrapped(fonts.Status);
@@ -789,7 +855,9 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
     private bool ChooseFont(string label, ref string value, bool allowFollow = false)
     {
         bool changed = false;
-        if (!ImGui.BeginCombo(label, value.Length == 0 ? "跟随原文" : value)) return false;
+        Label(label);
+        ImGui.SetNextItemWidth(allowFollow ? -1 : W - 11 * E);
+        if (!ImGui.BeginCombo("##" + label, value.Length == 0 ? "跟随原文" : value)) return false;
         if (allowFollow && ImGui.Selectable("跟随原文", value.Length == 0)) { value = ""; changed = true; }
         foreach (string font in fonts.Choices)
         {
@@ -802,63 +870,60 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
 
     private bool DrawMaterial()
     {
-        Section("文字填色");
+        Caption("文字填色");
         int fill = (int)c.Raster.Fill;
-        if (Choice("填色模式", ref fill, FillNames)) c.Raster = c.Raster.WithFill((FillMode)fill);
-        bool changed = ImGui.ColorEdit3("文字颜色", ref c.Color);
+        if (Tabs("fill", ref fill, FillNames)) c.Raster = c.Raster.WithFill((FillMode)fill);
+        bool changed = Color("文字颜色", ref c.Color);
         if (c.Raster.Fill != FillMode.Solid)
         {
-            ImGui.Indent();
             if (c.Raster.Fill == FillMode.Gradient)
             {
                 var end = c.Raster.GradientEnd;
-                if (ImGui.ColorEdit3("渐变结束颜色", ref end)) c.Raster = c.Raster with { GradientEnd = end };
+                if (Color("渐变终点", ref end)) c.Raster = c.Raster with { GradientEnd = end };
+            }
+            if (c.Raster.Fill == FillMode.Gradient)
+            {
+                var start = ImGui.GetCursorScreenPos();
+                var end = start + new Vector2(W, E * .35f);
+                uint a = ImGui.GetColorU32(new Vector4(c.Color, 1)), b = ImGui.GetColorU32(new Vector4(c.Raster.GradientEnd, 1));
+                ImGui.GetWindowDrawList().AddRectFilledMultiColor(start, end, a, b, b, a);
+                ImGui.Dummy(end - start);
             }
             if (Slider("渐变角度 (°)", c.Raster.GradientAngle, 0, 360, out var angle))
                 c.Raster = c.Raster with { GradientAngle = angle };
-            ImGui.Unindent();
         }
-        Section("光效与层次");
-        changed |= ImGui.ColorEdit3("发光颜色", ref c.Glow);
-        changed |= ImGui.SliderFloat("发光强度", ref c.GlowStrength, 0, 2, "%.2f", ImGuiSliderFlags.AlwaysClamp);
+        Caption("光效与层次");
+        changed |= Color("发光颜色", ref c.Glow);
+        changed |= Range("发光强度", ref c.GlowStrength, 0, 2, "%.2f");
         var outline = c.Raster.Outline;
-        if (ImGui.Checkbox("独立描边", ref outline))
+        if (Toggle("独立描边", ref outline))
             c.Raster = c.Raster with { Outline = outline };
         if (c.Raster.Outline)
         {
-            ImGui.Indent();
             var outlineColor = c.Raster.OutlineColor;
-            if (ImGui.ColorEdit3("描边颜色", ref outlineColor))
+            if (Color("描边颜色", ref outlineColor))
                 c.Raster = c.Raster with { OutlineColor = outlineColor };
             var outlineWidth = c.Raster.OutlineWidth;
-            if (ImGui.SliderFloat("描边粗细 (px)", ref outlineWidth, 0.5f, 8, "%.2f", ImGuiSliderFlags.AlwaysClamp))
+            if (Range("描边粗细 (px)", ref outlineWidth, 0.5f, 8, "%.2f"))
                 c.Raster = c.Raster with { OutlineWidth = outlineWidth };
-            ImGui.Unindent();
         }
-        var shadow = c.Raster.Shadow;
-        if (ImGui.Checkbox("柔和投影", ref shadow))
-            c.Raster = c.Raster with { Shadow = shadow };
-        SmallHint("在文字背面叠加柔边阴影，亮背景或强光场景下更清晰。");
-        if (c.Raster.Shadow)
+        if (ImGui.TreeNode("投影细节"))
         {
-            ImGui.Indent();
-            var shadowColor = c.Raster.ShadowColor;
-            if (ImGui.ColorEdit3("阴影颜色", ref shadowColor))
-                c.Raster = c.Raster with { ShadowColor = shadowColor };
-            var shadowX = c.Raster.ShadowX;
-            if (ImGui.SliderFloat("阴影 X 偏移 (px)", ref shadowX, -20, 20, "%.2f", ImGuiSliderFlags.AlwaysClamp))
-                c.Raster = c.Raster with { ShadowX = shadowX };
-            var shadowY = c.Raster.ShadowY;
-            if (ImGui.SliderFloat("阴影 Y 偏移 (px)", ref shadowY, -20, 20, "%.2f", ImGuiSliderFlags.AlwaysClamp))
-                c.Raster = c.Raster with { ShadowY = shadowY };
-            var shadowOpacity = c.Raster.ShadowOpacity;
-            if (ImGui.SliderFloat("阴影透明度", ref shadowOpacity, 0, 1, "%.2f", ImGuiSliderFlags.AlwaysClamp))
-                c.Raster = c.Raster with { ShadowOpacity = shadowOpacity };
-            ImGui.Unindent();
+            var shadow = c.Raster.Shadow;
+            if (Toggle("柔和投影", ref shadow)) c.Raster = c.Raster with { Shadow = shadow };
+            if (shadow)
+            {
+                var color = c.Raster.ShadowColor;
+                if (Color("阴影颜色", ref color)) c.Raster = c.Raster with { ShadowColor = color };
+                if (Slider("水平偏移", c.Raster.ShadowX, -20, 20, out var x)) c.Raster = c.Raster with { ShadowX = x };
+                if (Slider("垂直偏移", c.Raster.ShadowY, -20, 20, out var y)) c.Raster = c.Raster with { ShadowY = y };
+                if (Slider("投影强度", c.Raster.ShadowOpacity, 0, 1, out var opacity)) c.Raster = c.Raster with { ShadowOpacity = opacity };
+            }
+            ImGui.TreePop();
         }
-        Section("全局透明与远景");
-        changed |= ImGui.SliderFloat("全局字幕不透明度", ref c.Opacity, 0.15f, 1f, "%.2f", ImGuiSliderFlags.AlwaysClamp);
-        changed |= ImGui.Checkbox("远景距离淡化", ref c.DistanceFade);
+        Caption("全局透明与远景");
+        changed |= Range("全局不透明度", ref c.Opacity, 0.15f, 1f, "%.2f");
+        changed |= Toggle("远景距离淡化", ref c.DistanceFade);
         return changed;
     }
 
@@ -876,24 +941,22 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
     {
         int index = Array.FindIndex(Decorations, d => d.Kind == c.Raster.Decoration);
         if (index < 0) index = 0;
-        if (ImGui.Combo("装饰", ref index, DecorationNames, DecorationNames.Length))
+        if (Select("装饰", ref index, DecorationNames))
             c.Raster = c.Raster with { Decoration = Decorations[index].Kind };
         if (!RasterStyle.IsActiveDecoration(c.Raster.Decoration) || c.Raster.Decoration == DecorationKind.None) return;
-        ImGui.Indent();
         var decorationColor = c.Raster.DecorationColor;
-        if (ImGui.ColorEdit3("静默底色", ref decorationColor))
+        if (Color("静默底色", ref decorationColor))
             c.Raster = c.Raster with { DecorationColor = decorationColor };
         var decorationWidth = Math.Clamp(c.Raster.DecorationWidth, 0.5f, 8f);
-        if (ImGui.SliderFloat("装饰尺寸", ref decorationWidth, 0.5f, 8f, "%.2f", ImGuiSliderFlags.AlwaysClamp))
+        if (Range("装饰尺寸", ref decorationWidth, 0.5f, 8f, "%.2f"))
             c.Raster = c.Raster with { DecorationWidth = decorationWidth };
         var decorationPadding = c.Raster.DecorationPadding;
-        if (ImGui.SliderFloat("与文字间距 (px)", ref decorationPadding, 0, 32, "%.1f", ImGuiSliderFlags.AlwaysClamp))
+        if (Range("文字间距", ref decorationPadding, 0, 32, "%.1f"))
             c.Raster = c.Raster with { DecorationPadding = decorationPadding };
         var decorationOpacity = c.Raster.DecorationOpacity;
-        if (ImGui.SliderFloat("静默透明度", ref decorationOpacity, 0, 1, "%.2f", ImGuiSliderFlags.AlwaysClamp))
+        if (Range("静默透明度", ref decorationOpacity, 0, 1, "%.2f"))
             c.Raster = c.Raster with { DecorationOpacity = decorationOpacity };
-        SmallHint("设为 0 时平时隐身；生产 / 采集状态反馈由下方『昼夜与生活玩法联动』中的开关控制。");
-        ImGui.Unindent();
+
     }
 
     private bool DrawPresets()
@@ -901,12 +964,14 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
         bool changed = false;
         var active = c.FindPreset(c.PresetName);
         string label = active != null && active.Style == VisualStyle.Capture(c) ? active.Name : "自定义参数";
-        if (ImGui.BeginCombo("风格预设", label))
+        Label("风格预设", 5.5f);
+        ImGui.SetNextItemWidth(W - ImGui.CalcTextSize("另存为分享").X - 4 * ImGui.GetStyle().FramePadding.X - 2 * Gap);
+        if (ImGui.BeginCombo("##风格预设", label))
         {
             var list = c.ActivePresets.ToArray();
             if (list.Length == 0)
             {
-                ImGui.TextDisabled("暂无预设（可在下方输入名称保存新预设）");
+                ImGui.TextDisabled("暂无预设，请点击另存为创建");
             }
             else
             {
@@ -936,49 +1001,80 @@ internal sealed class SettingsUi(Configuration c, LyricLibrary library, WorldSce
             }
             ImGui.EndCombo();
         }
-        ImGui.InputText("自定义预设名称", ref presetName, 128);
-        string name = presetName.Trim();
-        var existing = c.FindPreset(name);
-        bool custom = existing != null && c.CustomPresets.Contains(existing);
-        ImGui.BeginDisabled(name.Length == 0 || existing != null && !custom);
-        if (ImGui.Button(custom ? "覆盖自定义预设" : "保存自定义预设")) changed |= c.SavePreset(name);
-        ImGui.EndDisabled();
-        if (ImGui.Button("导出分享码到剪贴板"))
+        ImGui.SameLine();
+        if (ImGui.Button("另存为")) ImGui.OpenPopup("另存风格");
+        if (ImGui.BeginPopup("另存风格"))
         {
-            try
+            ImGui.SetNextItemWidth(16 * E);
+            ImGui.InputText("##预设名称", ref presetName, 128);
+            string name = presetName.Trim();
+            var existing = c.FindPreset(name);
+            bool custom = existing != null && c.CustomPresets.Contains(existing);
+            ImGui.BeginDisabled(name.Length == 0 || existing != null && !custom);
+            if (ImGui.Button(custom ? "覆盖自定义预设" : "保存自定义预设") && c.SavePreset(name))
             {
-                ImGui.SetClipboardText(StyleShare.Export(c));
-                shareStatus = "已复制风格分享码。";
+                changed = true;
+                ImGui.CloseCurrentPopup();
             }
-            catch (FormatException) { shareStatus = "当前风格包含无效值，无法导出。"; }
+            ImGui.EndDisabled();
+            ImGui.EndPopup();
         }
         ImGui.SameLine();
-        if (ImGui.Button("从剪贴板导入"))
+        if (ImGui.Button("分享")) { shareStatus = ""; ImGui.OpenPopup("分享风格"); }
+        if (ImGui.BeginPopup("分享风格"))
         {
-            if (StyleShare.TryImport(ImGui.GetClipboardTextU8(), c, out shareStatus))
+            if (ImGui.Button("导出分享码到剪贴板"))
             {
-                presetName = "";
-                changed = true;
+                try
+                {
+                    ImGui.SetClipboardText(StyleShare.Export(c));
+                    shareStatus = "已复制风格分享码。";
+                }
+                catch (FormatException) { shareStatus = "当前风格包含无效值，无法导出。"; }
             }
+            ImGui.SameLine();
+            if (ImGui.Button("从剪贴板导入"))
+            {
+                if (StyleShare.TryImport(ImGui.GetClipboardTextU8(), c, out shareStatus))
+                {
+                    presetName = "";
+                    changed = true;
+                }
+            }
+            if (shareStatus.Length > 0) ImGui.TextWrapped(shareStatus);
+            ImGui.EndPopup();
         }
-        if (shareStatus.Length > 0) ImGui.TextWrapped(shareStatus);
         return changed;
     }
 
-    private string ClearCache()
+    private CacheResult ClearCache(Track? track = null, double duration = 0)
     {
         try
         {
+            if (track != null)
+                return new($"已清除本曲的 {library.ClearTrackCache(track, duration)} 个缓存文件", track.SongKey);
             int count = library.ClearCache();
-            return count == 0 ? "歌词缓存已为空" : $"已清理 {count} 个缓存文件";
+            return new(count == 0 ? "歌词缓存已为空" : $"已清理 {count} 个缓存文件");
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            return $"歌词缓存清理未完成：{e.Message}";
+            return new($"歌词缓存清理未完成，{e.Message}");
         }
     }
 
-    public void Dispose() => cacheClear?.GetAwaiter().GetResult();
+    private void ClearSample()
+    {
+        previewCache?.Clear();
+        previewInk = null;
+    }
+
+    public void Dispose()
+    {
+        previewCache?.Dispose();
+        StopVersionSearch();
+        Task.WhenAll(retiredSearches).GetAwaiter().GetResult();
+        cacheClear?.GetAwaiter().GetResult();
+    }
 
     private void DrawPoseControls()
     {

@@ -1,4 +1,6 @@
 using Dalamud.Configuration;
+using WorldLyrics.Lyrics;
+using WorldLyrics.Media;
 
 namespace WorldLyrics;
 
@@ -64,6 +66,8 @@ public sealed class Configuration : IPluginConfiguration
     public int Version { get; set; } = CurrentVersion;
     public bool Enabled = true, HideInDuty = true, CameraHeading;
     public bool HideInCutscene = true, HideInCombat;
+    public bool ShowLyricsWhenUiHidden = true;
+    internal bool LyricsOnlyWhenUiHidden(bool gpose) => !gpose && Enabled && ShowLyricsWhenUiHidden;
     public WorldAnchorMode WorldAnchor = WorldAnchorMode.World;
     internal bool LeavesTrail => Placement is SpawnMode.TrailPath or SpawnMode.WakeTrail;
     internal WorldAnchorMode EffectiveAnchor => LeavesTrail ? WorldAnchorMode.World : WorldAnchor;
@@ -78,6 +82,10 @@ public sealed class Configuration : IPluginConfiguration
     public bool CraftEffects = true, FishingEffects = true, GatheringEffects = true;
     public InteractionMode HqCelebration = InteractionMode.Shatter;
     public SpawnMode Placement = SpawnMode.ForwardFan;
+    public bool AdaptToMovement = true;
+    public bool SmartComposition;
+    internal bool SupportsMovement => EffectiveAnchor == WorldAnchorMode.World &&
+        (LeavesTrail || Placement is SpawnMode.CameraFront or SpawnMode.PlayerFront or SpawnMode.ForwardFan);
     public float Distance = 14, Elevation = 1.38f, TextHeight = 0.85f;
     public float RandomSpreadDeg = 55f, RandomDistanceRange = 3.5f, RandomElevationRange = 0.55f;
     public int MaxPlanes = 6;
@@ -176,7 +184,26 @@ public sealed class Configuration : IPluginConfiguration
         if (removed && SameName(PresetName, name)) PresetName = "";
         return removed;
     }
+    public string LockedPlayerApp = "";
     public bool UseLrclib = true, UseNetEase, UseQqMusic, Translation = true;
+    public bool PreferBilingual = true;
+    public Dictionary<string, SongPreference> SongPreferences = new();
+
+    internal SongPreference PreferenceFor(Track? track) =>
+        track != null && Volatile.Read(ref SongPreferences).TryGetValue(track.SongKey, out var p)
+            ? p : SongPreference.Default;
+
+    internal int OffsetFor(Track? track) => OffsetMs + PreferenceFor(track).OffsetMs;
+
+    internal void Remember(Track track, SongPreference preference)
+    {
+        // The IPC heartbeat can read the previous snapshot while the settings window is editing.
+        var copy = new Dictionary<string, SongPreference>(SongPreferences);
+        preference = preference.Checked();
+        if (preference == SongPreference.Default) copy.Remove(track.SongKey);
+        else copy[track.SongKey] = preference;
+        Volatile.Write(ref SongPreferences, copy);
+    }
     public string LrcDirectory = "";
     public int OffsetMs;
     public bool Atmosphere = true, Repeat = true, AmbientStars = true;
@@ -196,7 +223,21 @@ public sealed class Configuration : IPluginConfiguration
         bool repaired = CustomPresets == null || RemovedBuiltIns == null;
         if (PresetName == null) { PresetName = ""; repaired = true; }
         if (Font == null) { Font = VisualStyle.DefaultFont; repaired = true; }
+        if (LockedPlayerApp == null || LockedPlayerApp.Length > 256 || LockedPlayerApp.Any(char.IsControl))
+        {
+            LockedPlayerApp = "";
+            repaired = true;
+        }
         if (LrcDirectory == null) { LrcDirectory = ""; repaired = true; }
+        if (SongPreferences == null) { SongPreferences = new(); repaired = true; }
+        else if (SongPreferences.Any(p => p.Key.Length != 64 || !p.Key.All(char.IsAsciiHexDigit) ||
+                                         p.Value == null || p.Value != p.Value.Checked()))
+        {
+            SongPreferences = SongPreferences.Where(p => p.Key.Length == 64 && p.Key.All(char.IsAsciiHexDigit) &&
+                                                        p.Value != null && p.Value.Checked() != SongPreference.Default)
+                                             .ToDictionary(p => p.Key, p => p.Value.Checked());
+            repaired = true;
+        }
         if (TitleFormat == null) { TitleFormat = "♪ {title} — {artist}"; repaired = true; }
         if (PatternTexture == null) { PatternTexture = ""; repaired = true; }
         if (Board == null) { Board = new(); repaired = true; }

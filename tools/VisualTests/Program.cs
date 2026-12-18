@@ -17,6 +17,10 @@ static class Program
     static int Main(string[] args)
     {
         Migration();
+        HiddenUiLyrics();
+        PlayerSelectionTests.Run();
+        TravelPlacementTests.Run();
+        CompositionTests.Run();
         Shares();
         Opacity();
         FontsAndRaster();
@@ -27,6 +31,7 @@ static class Program
         Release0212.Run();
         CompanionBoardTests.Run();
         LyricLookupTests.Run();
+        SongVersionTests.Run();
         GalleryTests.Run();
         foreach (string linkedConfig in args)
         {
@@ -119,6 +124,29 @@ static class Program
             Check(persistedDel.DeletePreset(remaining), "delete remaining built-in " + remaining);
         Check(!persistedDel.ActivePresets.Any(), "all seven built-in presets can be deleted permanently");
         Console.WriteLine("PASS  Config migration, seven wolf presets, deletable built-in/custom presets, backface defaults and saved overrides");
+    }
+
+    static void HiddenUiLyrics()
+    {
+        var c = JsonConvert.DeserializeObject<Configuration>("""{"Version":13,"Enabled":true}""")!;
+        c.Migrate();
+        Check(new Configuration().ShowLyricsWhenUiHidden && c.LyricsOnlyWhenUiHidden(false),
+            "lyrics stay visible for new settings and missing keys");
+        var share = StyleShare.Export(c);
+        c.ShowLyricsWhenUiHidden = false;
+        Check(!JsonConvert.DeserializeObject<Configuration>(JsonConvert.SerializeObject(c))!.ShowLyricsWhenUiHidden, "explicit hide persists");
+        c.ShowLyricsWhenUiHidden = true;
+        c = JsonConvert.DeserializeObject<Configuration>(JsonConvert.SerializeObject(c))!;
+        Check(c.LyricsOnlyWhenUiHidden(false) && !c.LyricsOnlyWhenUiHidden(true) && StyleShare.Export(c) == share,
+            "hidden UI choice persists locally and leaves GPose and shared styles alone");
+        c.HideInDuty = c.HideInCombat = c.HideInCutscene = true;
+        Check(c.AllowsScene(false, false, false, false) && !c.AllowsScene(false, true, false, false) &&
+              !c.AllowsScene(false, false, true, false) && !c.AllowsScene(false, false, false, true),
+            "hidden UI choice respects scene filters");
+        c.Enabled = false;
+        c.Gallery.Enabled = c.Board.Enabled = true;
+        Check(!c.LyricsOnlyWhenUiHidden(false), "board and gallery alone do not request hidden UI lyrics");
+        Console.WriteLine("PASS  Hidden UI default, persistence, GPose, scene filters and disabled lyrics");
     }
 
     static void Shares()
@@ -321,7 +349,7 @@ static class Program
             Check(HasRgb(shaded, (r,g,b) => r < 15 && g < 15 && b > 180, 5) && SameMask(baseline, shaded), "soft offset shadow");
             cfg.GlowStrength = 2;
             cfg.Glow = cfg.Color = Vector3.One;
-            cfg.Raster = new() { ShadowX = 5, ShadowY = 4, ShadowColor = Vector3.Zero };
+            cfg.Raster = new() { Shadow = false, ShadowX = 5, ShadowY = 4, ShadowColor = Vector3.Zero };
             var bright = Render();
             cfg.Raster = cfg.Raster with { Shadow = true };
             var shadowed = Render();

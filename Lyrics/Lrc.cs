@@ -6,6 +6,18 @@ namespace WorldLyrics.Lyrics;
 internal sealed record Line(int Ms, string Original, string Translation);
 internal sealed record Sheet(string Source, Line[] Lines, bool Instrumental = false)
 {
+    internal bool HasTranslation { get; } = Lines.Any(l => l.Original.Length != 0 && l.Translation.Length != 0);
+
+    // The sweep runs on the media clock. Travel needs the remaining real-world seconds.
+    internal (double Duration, double? RemainingSeconds) Timing(int index, double trackPos, double rate, double hold)
+    {
+        if (index + 1 >= Lines.Length) return (hold, null);
+        int next = Lines[index + 1].Ms;
+        double duration = (next - Lines[index].Ms) / 1000d;
+        double remaining = (next / 1000d - trackPos) / rate;
+        return (duration, remaining is > 0 and < double.PositiveInfinity ? remaining : null);
+    }
+
     public int At(double seconds)
     {
         int lo = 0, hi = Lines.Length;
