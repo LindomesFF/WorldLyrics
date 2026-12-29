@@ -439,24 +439,46 @@ internal static class GalleryTests
                         "suppressBoard yields companion board cleanly when WorldHolo board is active");
 
                     cfg.ShowLyricsWhenUiHidden = cfg.OccludeByGameWindows = true;
-                    int RenderLyrics(bool hidden)
+                    int RenderLayers(bool hidden, bool images = false, bool lyrics = true, bool blockScreen = false)
                     {
                         list._ResetForNewFrame();
                         list.PushClipRect(Vector2.Zero, cam.HalfSize * 2);
                         list.PushTextureID(ImGui.GetFontTexIdWhitePixel());
-                        lyricScene.Submit(cam, Vector3.Zero, draws, suppressBoard: hidden, skipWindowMask: hidden);
-                        try { draws.Flush(list, () => hidden ? throw new Exception("hidden menu mask") : null); }
+                        if (lyrics) lyricScene.Submit(cam, Vector3.Zero, draws, suppressBoard: hidden, skipWindowMask: hidden);
+                        if (images) imgScene.Submit(cam, draws, skipWindowMask: hidden);
+                        try { draws.Flush(list, () => hidden ? throw new Exception("hidden menu mask") : blockScreen ? [] : null); }
                         finally { draws.EndFrame(); }
                         return list.VtxBuffer.Size;
                     }
                     lyricScene.BeginFrame(false, 12);
                     lyricScene.UpdateLyric(2, resumed: false);
-                    int lyricsOnly = RenderLyrics(cfg.LyricsOnlyWhenUiHidden(false));
-                    int restored = RenderLyrics(false);
+                    int lyricsOnly = RenderLayers(true, lyrics: cfg.HiddenUiLayers(false).Lyrics);
+                    int restored = RenderLayers(false);
                     Check(lyricsOnly > 0, $"timed lyrics should render on hidden HUD ({lyricsOnly} vertices, {restored} restored)");
                     Check(!lyricScene.Frozen && lyricScene.Planes.Single().PlaybackElapsed == 2, "playback clock continues");
                     Check(lyricScene.Board.Ready && restored > lyricsOnly, "board returns when showing the HUD");
                     Console.WriteLine("PASS  Hidden UI bilingual lyric draw, playback clock, window masking and board restoration");
+                    imgScene.BeginFrame(false, 12);
+                    var layers = cfg.HiddenUiLayers(false);
+                    int imagesOnly = RenderLayers(true, images: true, lyrics: false);
+                    int both = RenderLayers(true, images: layers.Images, lyrics: layers.Lyrics);
+                    Check(imagesOnly > 0 && both == lyricsOnly + imagesOnly, "gallery renders alone and alongside timed lyrics");
+                    Check(!imgScene.Frozen && imgScene.Time == 12 && RenderLayers(false, true, false, blockScreen: true) == 0,
+                        "gallery runs without hidden window masks, then respects visible windows");
+                    // Start a fresh scene, independent of the five-second manual-clear delay tested above.
+                    controller.OnTerritoryChanged(2);
+                    ctrlCfg.AutoSpawn = true;
+                    Check(SpinWait.SpinUntil(() =>
+                    {
+                        controller.Update(2, Vector3.Zero, true, false, false, false, false, false, cam, Vector3.Zero, 0);
+                        return controller.Scene.Planes.Count > 0;
+                    }, 3000), "automatic gallery starts without a settings window");
+                    ctrlCfg.HideInDuty = ctrlCfg.HideInCutscene = ctrlCfg.HideInCombat = true;
+                    Check(controller.MayDrawDepth(false, false, false, false, false) &&
+                          !controller.MayDrawDepth(false, false, true, false, false) &&
+                          !controller.MayDrawDepth(false, false, false, true, false) &&
+                          !controller.MayDrawDepth(false, false, false, false, true), "gallery depth and scene filters");
+                    Console.WriteLine("PASS  Hidden HUD images, mixed layers, restored masks, automatic slideshow and gallery depth eligibility");
                     lyricScene.Clear();
                     lyricScene.Spawn("Timing", Vector3.Zero, 0, cam, false, 8, synced: true);
                     var current = lyricScene.Planes.Single();
@@ -465,7 +487,7 @@ internal static class GalleryTests
                     Check(SpinWait.SpinUntil(() =>
                     {
                         lyricScene.UpdateLyric(1, false);
-                        return RenderLyrics(true) > 0;
+                        return RenderLayers(true) > 0;
                     }, 5000), "original visible before translation");
                     var pos = current.Center; // Layout settles when the original glyphs are first visible.
                     Check(pos != originalSlot && current.Layout == WorldScene.LayoutPass.None,
@@ -473,7 +495,7 @@ internal static class GalleryTests
                     Check(SpinWait.SpinUntil(() =>
                     {
                         lyricScene.UpdateLyric(1.5, false, "时间");
-                        Check(RenderLyrics(true) > 0, "no blank frame while warming bilingual texture");
+                        Check(RenderLayers(true) > 0, "no blank frame while warming bilingual texture");
                         return current.Translation == "时间";
                     }, 5000) && ReferenceEquals(current, lyricScene.Planes.Single()) && current.Center == pos &&
                        current.PlaybackElapsed == 1.5 && current.Caption == "Timing 时间", "late translation in place");
@@ -484,7 +506,7 @@ internal static class GalleryTests
                     Check(SpinWait.SpinUntil(() =>
                     {
                         lyricScene.UpdateLyric(1, false);
-                        return RenderLyrics(true) > 0 && lyricScene.Planes[^1].GlyphSize != default;
+                        return RenderLayers(true) > 0 && lyricScene.Planes[^1].GlyphSize != default;
                     }, 5000) && current.OpacityFactor is > 0 and <= 0.49f &&
                        lyricScene.Planes[^1].OpacityFactor == 1 && current.Center == pos,
                        "hidden HUD draw keeps current lyrics bright and history fixed");

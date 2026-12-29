@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Newtonsoft.Json;
 using WorldLyrics;
 using WorldLyrics.Media;
@@ -36,6 +37,21 @@ internal static class PlayerSelectionTests
         route.Observe(2, song, true, false, false);
         Check(route.Select(auto, [browser], 1) == 1, "closed player releases automatic hold");
         Console.WriteLine("PASS  Music stays selected through system changes, pause and track transitions, and releases on stop");
+
+        long start = Stopwatch.GetTimestamp();
+        var playing = new Playback(song, true, 10, 180, 1.5, start, "Playing", 3);
+        var gap = playing.DuringGap(song, true, start + Stopwatch.Frequency / 2);
+        Check(gap.Track == song && !gap.Playing && Math.Abs(gap.Position - 10.75) < 0.001 &&
+            gap.Revision == 3, "missing sample freezes the current playback position");
+        Check(gap.DuringGap(song, true, start + Stopwatch.Frequency).Position == gap.Position &&
+            gap.DuringGap(song, true, start + 2 * Stopwatch.Frequency).Track == null,
+            "partial samples cannot renew the last valid timestamp");
+        Check(playing.DuringGap(song, false, start).Track == null &&
+            playing.DuringGap(video, true, start).Track == null &&
+            playing.DuringGap(null, true, start).Track == null &&
+            Playback.Idle("").DuringGap(song, true, start).Track == null,
+            "incomplete data cannot revive another session or start lookup");
+        Console.WriteLine("PASS  SMTC partial samples freeze briefly, expire and never publish new media");
 
         var picker = new PlayerPicker("", () => { });
         picker.Choose(music);

@@ -235,9 +235,9 @@ internal sealed class GalleryController : IDisposable
         ready = true;
     }
 
-    internal void SubmitDraw(CameraFrame camera, WorldDrawList draws)
+    internal void SubmitDraw(CameraFrame camera, WorldDrawList draws, bool skipWindowMask = false)
     {
-        if (ready) scene.Submit(camera, draws);
+        if (ready) scene.Submit(camera, draws, skipWindowMask);
     }
 
     public void Dispose()

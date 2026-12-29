@@ -15,6 +15,17 @@ internal sealed record Playback(Track? Track, bool Playing, double Base, double 
                                 double Rate, long Stamp, string Status, long Revision)
 {
     public static Playback Idle(string status) => new(null, false, 0, 0, 1, 0, status, 0);
-    public double Position => Math.Clamp(Base + (Playing ? Stopwatch.GetElapsedTime(Stamp).TotalSeconds * Rate : 0),
-                                         0, Duration > 0 ? Duration : double.MaxValue);
+    public double Position => PositionAt(Stopwatch.GetTimestamp());
+    private double PositionAt(long now) =>
+        Math.Clamp(Base + (Playing ? Stopwatch.GetElapsedTime(Stamp, now).TotalSeconds * Rate : 0),
+                   0, Duration > 0 ? Duration : double.MaxValue);
+
+    // Keep the last good stamp so repeated partial reads cannot extend the grace period.
+    internal Playback DuringGap(Track? candidate, bool sameSession, long now)
+    {
+        const string waiting = "等待播放器更新";
+        if (!sameSession || Track == null || Track != candidate || Stopwatch.GetElapsedTime(Stamp, now).TotalSeconds >= 2)
+            return Idle(waiting);
+        return this with { Playing = false, Base = PositionAt(now), Status = waiting };
+    }
 }

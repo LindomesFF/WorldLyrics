@@ -27,13 +27,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           if ($env:GITHUB_REF_NAME -notmatch '^v\d+\.\d+\.\d+$') { throw 'Expected vMAJOR.MINOR.PATCH' }
           $archive = Join-Path $env:RUNNER_TEMP 'dalamud.7z'
-          $refs = Join-Path $env:RUNNER_TEMP 'dalamud-15.0.4.2'
-          $uri = 'https://raw.githubusercontent.com/ottercorp/dalamud-distrib/09208d3daa0c6d875c2e8acae8fa7b4fd98ff89e/latest.7z'
+          $refs = Join-Path $env:RUNNER_TEMP 'dalamud-15.0.5.0'
+          $uri = 'https://raw.githubusercontent.com/ottercorp/dalamud-distrib/68afe0f72a62386d1782c862fac971525d82f078/latest.7z'
           Invoke-WebRequest -Uri $uri -OutFile $archive -MaximumRetryCount 3
           7z x $archive "-o$refs" -y
           if ($LASTEXITCODE) { throw 'Reference archive extraction failed' }
           $dll = @(Get-ChildItem -LiteralPath $refs -Filter 'Dalamud.dll' -Recurse)
-          if ($dll.Count -ne 1 -or (Get-FileHash -LiteralPath $dll[0].FullName).Hash -ne 'D3A4FFD55935E55C1E2677D6DD1A27C89A84BD207C15645AA4FD169845B49276') { throw 'CN reference mismatch' }
+          if ($dll.Count -ne 1 -or (Get-FileHash -LiteralPath $dll[0].FullName).Hash -ne '78791404FF6ABD9A8193AA02EF109584C42D60E58F321163CB9799DAC5732C7E') { throw 'CN reference mismatch' }
           "DalamudLibPath=$($dll[0].DirectoryName)" >> $env:GITHUB_ENV
 
       - name: Run visual tests
@@ -75,7 +75,9 @@ jobs:
           if ($LASTEXITCODE) { throw 'Unable to read releases' }
           $found = $existing | Where-Object tagName -eq $tag
           if (!$found) {
-            gh release create $tag --verify-tag --draft --title "WorldLyrics $tag" --generate-notes
+            $notes = (Get-Content -Raw pluginmaster.json | ConvertFrom-Json)[0].Changelog
+            if ($notes) { gh release create $tag --verify-tag --draft --title "WorldLyrics $tag" --notes "$notes" }
+            else { gh release create $tag --verify-tag --draft --title "WorldLyrics $tag" --generate-notes }
             if ($LASTEXITCODE) { throw 'Draft creation failed' }
           }
           gh release upload $tag WorldLyrics.zip pluginmaster.json --clobber

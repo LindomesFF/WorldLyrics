@@ -9,8 +9,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <DalamudLibPath Condition="'$(DalamudLibPath)' == '' and '$(DALAMUD_HOME)' != ''">$(DALAMUD_HOME)</DalamudLibPath>
-    <DalamudLibPath Condition="'$(DalamudLibPath)' == '' and Exists('$(APPDATA)\XIVLauncherCN\addon\Hooks\15.0.4.2\Dalamud.dll')">$(APPDATA)\XIVLauncherCN\addon\Hooks\15.0.4.2</DalamudLibPath>
-    <DalamudLibPath Condition="'$(DalamudLibPath)' == ''">$(APPDATA)\XIVLauncherCN\addon\Hooks\dev</DalamudLibPath>
+    <DalamudLibPath Condition="'$(DalamudLibPath)' == '' and Exists('$(APPDATA)\XIVLauncherCN\addon\Hooks\dev\Dalamud.dll')">$(APPDATA)\XIVLauncherCN\addon\Hooks\dev</DalamudLibPath>
+    <DalamudLibPath Condition="'$(DalamudLibPath)' == ''">$(APPDATA)\XIVLauncherCN\addon\Hooks\15.0.5.0</DalamudLibPath>
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="LegacyShares.txt" LogicalName="WorldLyrics.LegacyShares.txt" />

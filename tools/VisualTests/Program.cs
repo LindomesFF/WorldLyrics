@@ -17,7 +17,7 @@ static class Program
     static int Main(string[] args)
     {
         Migration();
-        HiddenUiLyrics();
+        HiddenUiLayers();
         PlayerSelectionTests.Run();
         TravelPlacementTests.Run();
         CompositionTests.Run();
@@ -126,18 +126,21 @@ static class Program
         Console.WriteLine("PASS  Config migration, seven wolf presets, deletable built-in/custom presets, backface defaults and saved overrides");
     }
 
-    static void HiddenUiLyrics()
+    static void HiddenUiLayers()
     {
-        var c = JsonConvert.DeserializeObject<Configuration>("""{"Version":13,"Enabled":true}""")!;
+        var c = JsonConvert.DeserializeObject<Configuration>("""{"Version":13,"Enabled":true,"Gallery":{"Enabled":true}}""")!;
         c.Migrate();
-        Check(new Configuration().ShowLyricsWhenUiHidden && c.LyricsOnlyWhenUiHidden(false),
-            "lyrics stay visible for new settings and missing keys");
+        Check(new Configuration().ShowLyricsWhenUiHidden && new Configuration().Gallery.ShowImagesWhenUiHidden &&
+              c.HiddenUiLayers(false) == (true, true), "new and existing settings retain both enabled layers");
         var share = StyleShare.Export(c);
         c.ShowLyricsWhenUiHidden = false;
+        Check(c.HiddenUiLayers(false) == (false, true), "images can be retained without lyrics");
+        Check(c.HiddenUiLayers(false, manualFreeze: true) == (true, true), "manual subtitle freeze still works");
         Check(!JsonConvert.DeserializeObject<Configuration>(JsonConvert.SerializeObject(c))!.ShowLyricsWhenUiHidden, "explicit hide persists");
         c.ShowLyricsWhenUiHidden = true;
+        c.Gallery.ShowImagesWhenUiHidden = false;
         c = JsonConvert.DeserializeObject<Configuration>(JsonConvert.SerializeObject(c))!;
-        Check(c.LyricsOnlyWhenUiHidden(false) && !c.LyricsOnlyWhenUiHidden(true) && StyleShare.Export(c) == share,
+        Check(c.HiddenUiLayers(false) == (true, false) && c.HiddenUiLayers(true) == default && StyleShare.Export(c) == share,
             "hidden UI choice persists locally and leaves GPose and shared styles alone");
         c.HideInDuty = c.HideInCombat = c.HideInCutscene = true;
         Check(c.AllowsScene(false, false, false, false) && !c.AllowsScene(false, true, false, false) &&
@@ -145,8 +148,13 @@ static class Program
             "hidden UI choice respects scene filters");
         c.Enabled = false;
         c.Gallery.Enabled = c.Board.Enabled = true;
-        Check(!c.LyricsOnlyWhenUiHidden(false), "board and gallery alone do not request hidden UI lyrics");
-        Console.WriteLine("PASS  Hidden UI default, persistence, GPose, scene filters and disabled lyrics");
+        Check(c.HiddenUiLayers(false) == default, "board and hidden gallery cannot request lyrics");
+        c.Gallery.ShowImagesWhenUiHidden = true;
+        Check(c.HiddenUiLayers(false) == (false, true) && c.HiddenUiLayers(true, true) == default,
+            "gallery alone keeps drawing, GPose remains independent");
+        c.Gallery.Enabled = false;
+        Check(c.HiddenUiLayers(false) == default, "HUD preference never enables the gallery");
+        Console.WriteLine("PASS  Independent hidden HUD lyrics and gallery, defaults, persistence, freeze, GPose and scene filters");
     }
 
     static void Shares()

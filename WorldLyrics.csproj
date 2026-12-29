@@ -22,13 +22,14 @@
     <Deterministic>true</Deterministic>
     <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
     <PathMap>$(MSBuildProjectDirectory)=WorldLyrics</PathMap>
-    <Version>0.3.6</Version>
+    <Version>0.3.8</Version>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
     <DalamudLibPath Condition="'$(DalamudLibPath)' == '' and '$(DALAMUD_HOME)' != ''">$(DALAMUD_HOME)</DalamudLibPath>
-    <DalamudLibPath Condition="'$(DalamudLibPath)' == '' and Exists('$(APPDATA)\XIVLauncherCN\addon\Hooks\15.0.4.2\Dalamud.dll')">$(APPDATA)\XIVLauncherCN\addon\Hooks\15.0.4.2</DalamudLibPath>
-    <DalamudLibPath Condition="'$(DalamudLibPath)' == ''">$(APPDATA)\XIVLauncherCN\addon\Hooks\dev</DalamudLibPath>
+    <DalamudLibPath Condition="'$(DalamudLibPath)' == '' and Exists('$(APPDATA)\XIVLauncherCN\addon\Hooks\dev\Dalamud.dll')">$(APPDATA)\XIVLauncherCN\addon\Hooks\dev</DalamudLibPath>
+    <DalamudLibPath Condition="'$(DalamudLibPath)' == ''">$(APPDATA)\XIVLauncherCN\addon\Hooks\15.0.5.0</DalamudLibPath>
     <Name>WorldLyrics</Name>
     <Author>Lindomes</Author>
+    <Changelog Condition="'$(Version)' == '0.3.8'">隐藏游戏界面时可分别保留歌词和世界图片。已启用的图库默认继续轮播，可在「世界图片 → 空间布局 → 显示规则」选择「一并隐藏」。播放器短暂缺少播放状态或时间轴时，歌词会暂停并自动重试。</Changelog>
     <Description>World-space synchronized lyrics, instrumental title cards, and floating image gallery. Open settings with /wlyrics or /wl.</Description>
     <Punchline>Leave glowing lyrics and floating images along your path.</Punchline>
     <Tags>lyrics;gallery;music;overlay</Tags>

@@ -8,7 +8,7 @@ WorldLyrics places synchronized lyrics along your path in Final Fantasy XIV. Eac
 
 ### 安装和首次预览
 
-适用环境为 Windows x64、XIVLauncherCN、Dalamud 15.0.4.2（API 15）。本地编译需要 .NET 10 SDK。
+适用环境为 Windows x64、XIVLauncherCN、Dalamud API 15。发布构建使用国服 15.0.5.0，本地编译需要 .NET 10 SDK。
 
 1. **开发版**　在项目根目录运行 `dotnet build -c Release -warnaserror`。打开 `/xlsettings` → 插件 → 本地插件（旧版为实验性 → 开发插件位置），添加 `bin\Release\net10.0-windows\WorldLyrics.dll` 的完整路径并保存，再到 `/xlplugins` 的已安装开发版插件中启用。保留 DLL 同目录的依赖和清单。[Dalamud CN 开发说明](https://ottercorp.github.io/faq/development.html)
 2. **已发布版本**　将 `https://github.com/LindomesFF/WorldLyrics/releases/latest/download/pluginmaster.json` 填入 Dalamud 的「自定义插件仓库」。保存后在插件安装器中搜索 WorldLyrics。
@@ -23,6 +23,8 @@ WorldLyrics places synchronized lyrics along your path in Final Fantasy XIV. Eac
 为与 WorldHolo 联动，同一客户端内的其他插件可通过 IPC 读取当前曲名、歌手、字幕、样式、配置目录和图库目录，也可请求查词。关闭世界飘字后，悬浮板和联动插件仍可使用已启用的歌词来源。分享摆拍或冻结场景前请检查其中的字幕内容。
 
 ### 播放器和歌词
+
+**0.3.8 播放器重试**　同一播放器的同一首歌暂时缺少播放状态或时间轴时，歌词会停在当前进度。插件在收到下一次事件或轮询时重试。距上次有效上报满两秒仍缺数据，就清除旧曲目。切换播放器、曲目变化、明确停止或识别到视频和图片时，不沿用这段进度。
 
 **防止视频抢歌**　默认跟随系统当前的播放器。识别到正在播放的歌曲后，即使其他软件开始放视频，插件仍跟着原播放器。暂停、继续和切换歌曲都保留当前选择，停止播放或关闭播放器后可以自动切换。明确标记为视频或图片的内容不会触发查词或生成曲名牌，手动锁定的播放器同样适用。启动时已暂停的歌曲会等到开始播放再查词。
 
@@ -69,7 +71,7 @@ WorldLyrics places synchronized lyrics along your path in Final Fantasy XIV. Eac
 
 过场动画和 NPC 对话期间默认隐藏，战斗中默认显示。GPose 沿用摆拍页的显示开关。
 
-在「世界空间 → 显示规则」中选择「保留歌词」或「一并隐藏」。新配置默认保留歌词，升级时沿用已保存的选择。普通场景下隐藏游戏界面后，歌词、译文及动效继续跟随音乐，无需冻结。设置窗口、悬浮板、控制条和世界图片会暂时隐藏。副本、过场和战斗中的隐藏设置依然生效，手动冻结和 GPose 的冻结状态保持不变。
+隐藏游戏界面时，歌词和图片可分别保留。在「世界空间 → 显示规则」选择「保留歌词」或「一并隐藏」。歌词和译文继续跟随音乐，升级时沿用已保存的选择。普通场景下设置窗口、悬浮板和控制条会暂时隐藏，恢复游戏界面后重新显示。手动冻结的字幕仍可用于截图，GPose 沿用摆拍设置。
 
 新配置默认避让游戏菜单窗口。背包、任务搜索器、地图等窗口覆盖字幕时，只裁掉重叠部分，文字和光尘一起被挡住。
 
@@ -92,6 +94,8 @@ WorldLyrics places synchronized lyrics along your path in Final Fantasy XIV. Eac
 「导出摆拍快照到剪贴板」记录当前未碎裂的字幕牌。`WLP1:` 保存文本、译文、锚点基准距离、相对位置与朝向、尺寸限制和每句微调。快照上限 32 KiB，最多 16 张牌，每条原文及译文各限 2048 个 UTF-16 码元。导入成功后在选定锚点还原并冻结，失败时保留当前场景。
 
 ### 世界图片
+
+在「世界图片 → 空间布局 → 显示规则 → 隐藏游戏 UI 时」选择「保留图片」或「一并隐藏」。启用世界图片后，默认在隐藏界面时继续显示图片并按原设置轮播，单独开启图片也有效。副本、过场、战斗、冻结和 3D 深度遮挡仍按设置生效。要截取不含图片的画面，请选「一并隐藏」。
 
 点击「管理图库」选择本地文件夹。是否读取子文件夹由你决定。每页最多显示 12 张缩略图，可按文件名搜索。选中后点击「投放所选图片」，也可以在「播放节奏」选择手动、顺序或随机。搜索只过滤选图界面，不影响自动轮播。
 
@@ -119,7 +123,7 @@ WorldLyrics places synchronized lyrics along your path in Final Fantasy XIV. Eac
 
 - [ ] 依次选择七套预设，核对字色、微光、厚度和粒子。保存名为 `My Glow` 的预设，修改后覆盖，用 `/wlyrics preset my glow` 调回，重载插件核对保存值，再删除。
 - [ ] 分别预览三种内置动效，在入场、退场或光尘逸散中途用 `/wl freeze` 定格并转动镜头。等待数秒，确认呼吸、缩放、光尘和透明度定格，解冻后连续推进。
-- [ ] 开启世界图片、悬浮板及控制条，打开设置窗口。选择「保留歌词」并隐藏游戏界面，确认双语歌词持续换句、扫光和切歌，其余内容隐藏。恢复界面后检查窗口与悬浮板。关闭该选项后复查手动冻结和 GPose。
+- [ ] 开启世界图片、悬浮板及控制条，打开设置窗口。隐藏游戏界面，分别验证仅保留图片、仅保留歌词、两者保留和两者隐藏。检查图片轮播、深度遮挡、歌词换句与扫光。关闭歌词后单独验证图片。恢复界面确认窗口避让和悬浮板恢复。复查手动冻结和 GPose。
 - [ ] 播放含长短句和末句的本地 LRC，在句中暂停、继续、拖动并切换扫光。用背包遮住半句、从背面与近镜观察。检查旧句、摆拍字幕和纯音乐标题上没有扫光。
 - [ ] 把「最多共存条数」设为 2，在冻结的 GPose 分别试七种阵型。粘贴 17 个非空行并夹入空行，检查拆行阵型将全部原文合并为 16 块，独立调整和重置其中一行。解冻后恢复 2 条。
 - [ ] 交替用两个命令前缀开关窗口、启停、预览、清空。分别以已冻结和已解冻状态进入 GPose，在里面手动切换，退出后核对原来的状态。
@@ -142,13 +146,15 @@ WorldLyrics places synchronized lyrics along your path in Final Fantasy XIV. Eac
 
 ### Install and preview
 
-Use 64-bit Windows with XIVLauncherCN and Dalamud **15.0.4.2 / API 15**. Building from source requires the .NET 10 SDK.
+Use 64-bit Windows with XIVLauncherCN and **Dalamud API 15**. Release builds use CN 15.0.5.0. Building from source requires the .NET 10 SDK.
 
 1. **Development build** — Run `dotnet build -c Release -warnaserror` in the project root. In `/xlsettings` → Experimental → Dev Plugin Locations, add the absolute path to `bin\Release\net10.0-windows\WorldLyrics.dll`. Enable it in the Dev Plugins section of `/xlplugins`. Keep its neighboring files together.
 2. **Release feed** — After the first release, append `/releases/latest/download/pluginmaster.json` to the GitHub repository URL. Add the result to Custom Plugin Repositories, save and install WorldLyrics in the plugin installer.
 3. Open `/wlyrics` or `/wl` outdoors. The preview button works without music. The default anchor is about 14 m ahead and 1.38 m above the player's feet. Choose character or camera heading, a Windows font, physical size, face and glow colors, particle count and fade timing. Duty hiding is on by default.
 
 ### Playback and lyric sources
+
+- In 0.3.8, a missing playback state or timeline briefly freezes the current song while SMTC retries. The old track expires after two seconds without a complete sample. Changing sessions or tracks, stopping playback, or identifying a video or image clears it immediately.
 
 - Enable **SMTC / system media controls** under General → System in the NetEase Cloud Music desktop client and switch tracks once. Check the detected track and time in settings. QQ Music, Spotify and browsers work when they publish the current Windows media session.
 - SMTC events update the track, playback state and timeline. LastUpdatedTime and a monotonic clock interpolate sparse reports at the player's playback rate. Adjust synchronization by up to 5000 ms in either direction. Positive values show lines earlier.
@@ -182,7 +188,7 @@ Export a `WLP1:` portrait snapshot to capture up to 16 intact cards, including t
 
 Both `/wl` and `/wlyrics` toggle the settings window without arguments. Add `toggle` to enable or disable and save, `freeze` to freeze or thaw, `clear` to clear the scene, or `preview` for a test lyric. Use `preset <name>` with a built-in Chinese name or a custom name, including spaces. Matching ignores case. A freeze command during automatic GPose freeze overrides it for that session. Leaving restores the previous manual state.
 
-Outside Group Pose, manually frozen subtitles remain visible when hiding the HUD for a screenshot. To keep live lyrics and translations in sync, choose 保留歌词 under 世界空间 → 显示规则 (on by default for new configurations). Hiding the HUD then hides the settings, board, control bar and gallery. Scene filters, manual freeze and Group Pose settings still apply.
+Outside Group Pose, manually frozen subtitles remain visible when hiding the HUD for a screenshot. To keep live lyrics and translations in sync, choose 保留歌词 under 世界空间 → 显示规则 (on by default for new configurations). The gallery can stay visible independently. Under 世界图片 → 空间布局 → 显示规则, choose 保留图片 (default) to keep the slideshow running or 一并隐藏 to hide it with the HUD. Settings, the board and its controls stay hidden. Scene filters, manual freeze and Group Pose settings still apply.
 
 
 - [ ] Cross a lyric in Off, Shatter and Water Ripple. Freeze on a crest or mid-burst, orbit behind the plane, approach the lens, cover half the text with a menu and thaw. Check masking and that the ripple leaves the line alive.
@@ -204,10 +210,12 @@ dotnet build -c Release -warnaserror
 dotnet run --project tools/VisualTests/VisualTests.csproj -c Release
 ./tools/Verify-Release.ps1 -UpdateManualPackage
 # Optional override for another installation or CI
-dotnet build -c Release -warnaserror "-p:DalamudLibPath=D:\build\Dalamud-15.0.4.2"
+dotnet build -c Release -warnaserror "-p:DalamudLibPath=D:\build\Dalamud-15.0.5.0"
 ```
 
-默认引用路径为 ` %APPDATA%\XIVLauncherCN\addon\Hooks\15.0.4.2 `。命令行属性或同名环境变量 `DalamudLibPath` 可覆盖该路径，也支持 `DALAMUD_HOME`。发布包位于 `bin/Release/net10.0-windows/WorldLyrics/latest.zip`。手动安装包为 `dist/WorldLyrics-v0.3.6.zip`，兼容文件名 `dist/WorldLyrics-v0.1.0.zip` 与 `dist/WorldLyrics-v0.2.0.zip` 使用相同内容，将其中 `WorldLyrics/` 整个文件夹解压至自选位置，再在本地开发插件设置中选择其中的 DLL。
+本地编译和测试优先使用 `%APPDATA%\XIVLauncherCN\addon\Hooks\dev`，找不到时尝试同级的 `15.0.5.0`。可用命令行属性或同名环境变量 `DalamudLibPath` 指定其他目录，也支持 `DALAMUD_HOME`。
+
+发布包位于 `bin/Release/net10.0-windows/WorldLyrics/latest.zip`。手动安装请将 `dist/WorldLyrics-v0.3.8.zip` 中的 `WorldLyrics/` 整个文件夹解压到自选位置，再在本地开发插件设置中选择其中的 DLL。
 
 The build uses the local CN libraries as references and embeds the MIT-licensed C#/WinRT projection runtime directly into `WorldLyrics.dll` (avoiding global `ComWrappers` registration conflicts across plugin reloads or other plugins). The Release ZIP includes the plugin, its manifest, and license notices. The Windows SDK, the game, Dalamud, music, lyrics and fonts are supplied separately by the host or selected providers.
 

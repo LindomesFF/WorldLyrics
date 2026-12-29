@@ -51,16 +51,3 @@ if ($UpdateManualPackage) {
     } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
 }
 Assert-Archive $manual 'WorldLyrics/' $runtime
-
-# Both legacy manual-install names carry the release identified by the embedded manifest.
-foreach ($aliasName in 'WorldLyrics-v0.1.0.zip', 'WorldLyrics-v0.2.0.zip') {
-    $manualInstall = Join-Path $distDir $aliasName
-    if ($UpdateManualPackage) {
-        $temp = Join-Path $distDir ([guid]::NewGuid().ToString() + '.zip')
-        try {
-            [IO.File]::Copy($manual, $temp)
-            Move-Item -LiteralPath $temp -Destination $manualInstall -Force
-        } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
-    }
-    Assert-Archive $manualInstall 'WorldLyrics/' $runtime
-}

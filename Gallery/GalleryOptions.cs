@@ -31,6 +31,7 @@ public sealed class GalleryOptions
     public bool HideInDuty = true;
     public bool HideInCutscene = true;
     public bool HideInCombat, EnableGPose = true;
+    public bool ShowImagesWhenUiHidden = true;
     public bool OccludeByGameWindows = true;
     public bool DepthOcclusion;
 

@@ -120,7 +120,8 @@ internal sealed class MediaMonitor : IDisposable
     [SupportedOSPlatform("windows10.0.17763")]
     private async Task Observe(CancellationToken token)
     {
-        var manager = await ReadAsync(Manager.RequestAsync(), token).ConfigureAwait(false);
+        var manager = await ReadAsync(Manager.RequestAsync(), token).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("SMTC manager unavailable");
         var route = new PlayerSelection();
         Dictionary<Session, PlayerOption> known = [];
         var titles = new Dictionary<long, Task<string>>();
@@ -163,8 +164,9 @@ internal sealed class MediaMonitor : IDisposable
                 var preference = Picker.Preference;
                 var system = manager.GetCurrentSession();
                 var live = new Dictionary<Session, PlayerOption>();
-                void Add(Session item)
+                void Add(Session? item)
                 {
+                    if (item == null) return;
                     if (known.TryGetValue(item, out var existing)) live[item] = existing;
                     else
                     {
@@ -174,7 +176,9 @@ internal sealed class MediaMonitor : IDisposable
                         live[item] = new(++nextId, app);
                     }
                 }
-                foreach (var item in manager.GetSessions()) Add(item);
+                var sessions = manager.GetSessions();
+                if (sessions != null)
+                    foreach (var item in sessions) Add(item);
                 if (system != null && !live.ContainsKey(system))
                 {
                     system = ListedSession(system, live);
@@ -227,16 +231,31 @@ internal sealed class MediaMonitor : IDisposable
                     {
                         var props = await ReadAsync(session.TryGetMediaPropertiesAsync(), token).ConfigureAwait(false);
                         metadataType = props?.PlaybackType;
-                        candidateTrack = BuildTrack(session.SourceAppUserModelId, props?.Title, props?.Artist, props?.AlbumTitle);
+                        candidateTrack = BuildTrack(known[session].App, props?.Title, props?.Artist, props?.AlbumTitle);
+                        if (props == null) Interlocked.Exchange(ref dirty, 1);
                         lastMetadata = Stopwatch.GetTimestamp();
                     }
                     var info = session.GetPlaybackInfo();
                     var timeline = session.GetTimelineProperties();
+                    if (!ReferenceEquals(preference, Picker.Preference)) continue;
+                    bool stopped = info?.PlaybackStatus is Status.Closed or Status.Stopped;
+                    bool nonMusic = metadataType is MediaType.Video or MediaType.Image ||
+                                    info?.PlaybackType is MediaType.Video or MediaType.Image;
+                    // A player can disappear or switch tracks between two WinRT calls.
+                    // Do not tear down the other sessions or look up a half-read song.
+                    if (info == null || timeline == null)
+                    {
+                        if (stopped || nonMusic) route.Observe(selected, null, false, stopped, nonMusic);
+                        var pending = Current.DuringGap(candidateTrack, previous != null && !stopped && !nonMusic,
+                            Stopwatch.GetTimestamp());
+                        reading = new(preference, pending);
+                        Interlocked.Exchange(ref dirty, 1);
+                        Picker.Publish(new(known.Values.OrderBy(s => s.Id).ToArray(), selected, route.Holding));
+                        await signal.WaitAsync(500, token).ConfigureAwait(false);
+                        continue;
+                    }
                     var playing = info.PlaybackStatus == Status.Playing;
-                    var track = route.Observe(selected, candidateTrack, playing,
-                        info.PlaybackStatus is Status.Closed or Status.Stopped,
-                        metadataType is MediaType.Video or MediaType.Image ||
-                        info.PlaybackType is MediaType.Video or MediaType.Image);
+                    var track = route.Observe(selected, candidateTrack, playing, stopped, nonMusic);
                     var rate = info.PlaybackRate is double r && double.IsFinite(r) && r > 0 ? r : 1;
                     var stamp = Stopwatch.GetTimestamp();
                     var raw = (timeline.Position, timeline.LastUpdatedTime);
@@ -299,10 +318,11 @@ internal sealed class MediaMonitor : IDisposable
             foreach (var candidate in same)
             {
                 var time = candidate.GetTimelineProperties();
-                if (time.LastUpdatedTime == reference.LastUpdatedTime && time.Position == reference.Position &&
+                if (reference != null && time != null &&
+                    time.LastUpdatedTime == reference.LastUpdatedTime && time.Position == reference.Position &&
                     time.EndTime == reference.EndTime) return candidate;
             }
-            return same.FirstOrDefault(s => s.GetPlaybackInfo().PlaybackStatus == Status.Playing) ?? same[0];
+            return same.FirstOrDefault(s => s.GetPlaybackInfo()?.PlaybackStatus == Status.Playing) ?? same[0];
         }
         catch (System.Runtime.InteropServices.COMException) { return null; }
     }
@@ -320,8 +340,9 @@ internal sealed class MediaMonitor : IDisposable
 
     // Only the SMTC projection is shipped, so bridge the two WinRT async calls here.
     [SupportedOSPlatform("windows10.0.17763")]
-    private static async Task<T> ReadAsync<T>(IAsyncOperation<T> op, CancellationToken token)
+    private static async Task<T?> ReadAsync<T>(IAsyncOperation<T>? op, CancellationToken token) where T : class
     {
+        if (op == null) return null;
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         op.Completed = (_, _) => done.TrySetResult();
         try

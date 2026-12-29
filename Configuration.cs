@@ -67,7 +67,10 @@ public sealed class Configuration : IPluginConfiguration
     public bool Enabled = true, HideInDuty = true, CameraHeading;
     public bool HideInCutscene = true, HideInCombat;
     public bool ShowLyricsWhenUiHidden = true;
-    internal bool LyricsOnlyWhenUiHidden(bool gpose) => !gpose && Enabled && ShowLyricsWhenUiHidden;
+    // GPose has its own visibility policy. Preserve the manual subtitle freeze shortcut.
+    internal (bool Lyrics, bool Images) HiddenUiLayers(bool gpose, bool manualFreeze = false) =>
+        gpose ? default : (Enabled && (ShowLyricsWhenUiHidden || manualFreeze),
+                           Gallery.Enabled && Gallery.ShowImagesWhenUiHidden);
     public WorldAnchorMode WorldAnchor = WorldAnchorMode.World;
     internal bool LeavesTrail => Placement is SpawnMode.TrailPath or SpawnMode.WakeTrail;
     internal WorldAnchorMode EffectiveAnchor => LeavesTrail ? WorldAnchorMode.World : WorldAnchor;

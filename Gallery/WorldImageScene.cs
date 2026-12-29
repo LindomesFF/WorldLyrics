@@ -305,7 +305,7 @@ internal sealed class WorldImageScene(ImageTextureCache cache, GalleryOptions co
         return (width * 0.5f, height * 0.5f);
     }
 
-    public void Submit(CameraFrame camera, WorldDrawList drawList)
+    public void Submit(CameraFrame camera, WorldDrawList drawList, bool skipWindowMask = false)
     {
         if (!Frozen)
         {
@@ -342,7 +342,7 @@ internal sealed class WorldImageScene(ImageTextureCache cache, GalleryOptions co
                 p.Alpha *= OpacityFactor(config.Opacity, config.DistanceFade, depth);
 
                 drawList.AddPlane(camera.Clip(p.PoseCenter).Z, camera, () => PrepareImage(camera, p),
-                    config.OccludeByGameWindows, config.DepthOcclusion);
+                    !skipWindowMask && config.OccludeByGameWindows, config.DepthOcclusion);
             }
             ++i;
         }

@@ -544,7 +544,8 @@ public sealed class Plugin : IDalamudPlugin
         bool gposeAllowed = gpose && gposeVisible;
         bool cutsceneVisible = (localLyrics && !config.HideInCutscene) || (localGallery && !config.Gallery.HideInCutscene);
         pi.UiBuilder.DisableCutsceneUiHide = anyLocal && (cutsceneVisible || gposeAllowed);
-        pi.UiBuilder.DisableUserUiHide = config.LyricsOnlyWhenUiHidden(gpose) ||
+        var keep = config.HiddenUiLayers(gpose, manualFreeze);
+        pi.UiBuilder.DisableUserUiHide = keep.Lyrics || keep.Images ||
                                         (anyLocal && (gpose ? gposeVisible : manualFreeze));
     }
 
@@ -567,9 +568,9 @@ public sealed class Plugin : IDalamudPlugin
 
     private bool MayDrawDepth(Playback state, Track? currentTrack, Sheet? currentSheet, bool lookupRunning,
         bool lyricsAllowed, bool freeze, bool gpose, bool inDuty, bool inCutscene, bool inCombat,
-        bool suppressBoard, bool lyricsOnly)
+        bool suppressBoard, bool showGallery)
     {
-        if (!lyricsOnly && gallery.MayDrawDepth(freeze, gpose, inDuty, inCutscene, inCombat)) return true;
+        if (showGallery && gallery.MayDrawDepth(freeze, gpose, inDuty, inCutscene, inCombat)) return true;
         if (config.DepthOcclusion && config.Enabled && lyricsAllowed &&
             (scene.Planes.Count != 0 || preview || ui.HasPendingSceneWork ||
              (currentTrack != null && (state.Playing || line >= 0) &&
@@ -585,8 +586,10 @@ public sealed class Plugin : IDalamudPlugin
     {
         // DisableUserUiHide keeps the entire Draw callback alive. Hide controls without closing them.
         bool gpose = client.IsGPosing;
-        bool lyricsOnly = config.LyricsOnlyWhenUiHidden(gpose) && gameGui.GameUiHidden;
-        bool showSettings = ui.Open && !lyricsOnly;
+        bool hudHidden = !gpose && gameGui.GameUiHidden;
+        var keep = config.HiddenUiLayers(gpose, manualFreeze);
+        bool showGallery = !hudHidden || keep.Images;
+        bool showSettings = ui.Open && !hudHidden;
         if (wasUiOpen && !showSettings)
             FlushDeferredConfigSave(force: true);
         wasUiOpen = showSettings;
@@ -604,7 +607,7 @@ public sealed class Plugin : IDalamudPlugin
         scene.UpdateStageContext(territoryId, stageFeet);
 
         bool holoBoardYielding = ipc.HoloBoardYielding;
-        bool suppressBoard = holoBoardYielding || lyricsOnly;
+        bool suppressBoard = holoBoardYielding || hudHidden;
 
         bool resetStyle = false;
         if (showSettings)
@@ -633,7 +636,8 @@ public sealed class Plugin : IDalamudPlugin
         }
         if ((!config.Board.Enabled || holoBoardYielding) && scene.Board.Ready) scene.Board.Reset();
 
-        bool wantsLyrics = config.Enabled || (!holoBoardYielding && config.Board.Enabled) || ipc.HoloWantsLyrics;
+        bool localLyrics = hudHidden ? keep.Lyrics : LocalLyricsOrBoardEnabled(holoBoardYielding);
+        bool wantsLyrics = localLyrics || ipc.HoloWantsLyrics;
         bool freeze = UpdateFreeze();
         UpdatePoseUi();
         bool resumed = scene.Frozen && !freeze;
@@ -661,7 +665,7 @@ public sealed class Plugin : IDalamudPlugin
             resetAfterFreeze = false;
         }
 
-        bool lyricsAllowed = LocalLyricsOrBoardEnabled(holoBoardYielding) && available &&
+        bool lyricsAllowed = localLyrics && available &&
                              config.AllowsScene(gpose, inDuty, inCutscene, inCombat);
         CameraFrame? rawCamera = available ? LocalMemory.ReadCamera() : null;
         if (lyricsAllowed && rawCamera != null && !suppressBoard && config.Board.Enabled && config.Board.ShowBar)
@@ -670,16 +674,16 @@ public sealed class Plugin : IDalamudPlugin
         bool depthRequested = config.AnyDepthOcclusion;
         var preparedCamera = depth.PrepareFrame(depthRequested, available, rawCamera,
             depthRequested && MayDrawDepth(state, current, currentSheet, lookupRunning, lyricsAllowed, freeze,
-                gpose, inDuty, inCutscene, inCombat, suppressBoard, lyricsOnly));
+                gpose, inDuty, inCutscene, inCombat, suppressBoard, showGallery));
 
         try
         {
             Vector3 pos = available ? player!.Position : default;
             float yaw = available ? player!.Rotation : 0;
 
-            if (!lyricsOnly)
+            if (showGallery)
                 gallery.Update(territoryId, stageFeet, available, freeze, gpose, inDuty, inCutscene, inCombat,
-                    preparedCamera, pos, yaw, ui.Open);
+                    preparedCamera, pos, yaw, showSettings);
 
             string? portrait = ui.TakePortrait();
             var sceneAction = ui.RequestedSceneAction;
@@ -691,9 +695,9 @@ public sealed class Plugin : IDalamudPlugin
                 if (!freeze && !lyricsAllowed && visible) ResetScene();
                 if (!freeze && !lyricsAllowed) visible = false;
                 preview = false;
-                if (!lyricsOnly && preparedCamera is { } galleryCam)
+                if (showGallery && preparedCamera is { } galleryCam)
                 {
-                    gallery.SubmitDraw(galleryCam, draws);
+                    gallery.SubmitDraw(galleryCam, draws, skipWindowMask: hudHidden);
                     draws.Draw();
                 }
                 return;
@@ -826,8 +830,8 @@ public sealed class Plugin : IDalamudPlugin
                 }
             }
 
-            scene.Submit(camera, pos, draws, suppressBoard, skipWindowMask: lyricsOnly);
-            if (!lyricsOnly) gallery.SubmitDraw(camera, draws);
+            scene.Submit(camera, pos, draws, suppressBoard, skipWindowMask: hudHidden);
+            if (showGallery) gallery.SubmitDraw(camera, draws, skipWindowMask: hudHidden);
             draws.Draw();
         }
         finally

@@ -271,6 +271,13 @@ internal sealed class GallerySettingsUi(GalleryOptions c, ImageCatalog catalog, 
         changed |= SpatialControls(mode, ref c.Distance, ref c.Elevation, ref c.ImageHeight, ref c.MaxPlanes,
             ref c.RandomSpreadDeg, ref c.RandomDistanceRange, ref c.RandomElevationRange, WorldImageScene.Capacity, true);
         Caption("显示规则");
+        Label("隐藏游戏 UI 时", 12);
+        int hud = c.ShowImagesWhenUiHidden ? 0 : 1;
+        if (Tabs("galleryHud", ref hud, ["保留图片", "一并隐藏"]))
+        {
+            c.ShowImagesWhenUiHidden = hud == 0;
+            changed = true;
+        }
         changed |= Scenes(ref c.HideInDuty, ref c.HideInCutscene, ref c.HideInCombat);
         changed |= Toggle("在 GPose 中显示", ref c.EnableGPose);
         if (DepthOcclusionRenderer.Included)
